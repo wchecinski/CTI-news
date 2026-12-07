@@ -2,7 +2,7 @@
 
 A self-hosted aggregator for cybersecurity news. It collects articles from RSS feeds, sitemaps and plain HTML pages, ranks them by importance, groups duplicate stories and highlights the threat actors, malware and topics you follow.
 
-**[Live demo](https://fluffyfluffer.github.io/CTI-news/)** with sample data: switch users, dashboards and filters, click entities. Changes are not saved in the demo.
+**[Live demo](https://wchecinski.github.io/CTI-news/)** with sample data: switch users, dashboards and filters, click entities. Changes are not saved in the demo.
 
 ![example](example.png)
 
@@ -21,7 +21,7 @@ A self-hosted aggregator for cybersecurity news. It collects articles from RSS f
 Requires Python 3.9+.
 
 ```bash
-git clone https://github.com/FluffyFluffer/CTI-news.git
+git clone https://github.com/wchecinski/CTI-news.git
 cd CTI-news
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
@@ -70,7 +70,7 @@ EPSS comes from FIRST.org and CVSS from NVD, cached in `news.db`. Without an NVD
 
 ```bash
 sudo apt install -y python3-venv git
-git clone https://github.com/FluffyFluffer/CTI-news.git && cd CTI-news
+git clone https://github.com/wchecinski/CTI-news.git && cd CTI-news
 bash deploy/install.sh         # systemd service on port 8080, refreshes news by itself
 ```
 
