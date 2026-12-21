@@ -12,8 +12,9 @@
   now is marked as announced, so the chat is not flooded with older news.
 * The buttons under a message (Important / Read) set the same flags as the dashboard, and changes
   made in the dashboard update the buttons in Telegram.
-* A daily report (top stories of the previous day) is sent after midnight, local time of the server,
-  and on the /raport command.
+* A daily report (top stories of the previous day, plus what is rising) is sent after midnight, local time of
+  the server, and on the /raport command. A weekly report (top stories of the week, trends, numbers) is sent
+  on Monday after midnight and on the /tydzien command.
 
 Who can use the bot: anybody on Telegram can write to it, so the server decides.
 * Chats that are not linked get no answer at all, except to a valid link code.
@@ -38,6 +39,7 @@ from datetime import date, datetime, timedelta
 
 import intel
 import telegram as tg
+import trends
 
 WINDOW = 72 * 3600            # stories of the last 3 days are (re)checked on every update
 REPORT_TOP = 10
@@ -51,8 +53,10 @@ BUTTON_DAYS = 7               # dashboard changes update the buttons of messages
 KEEP_MESSAGES = 30 * 86400
 LANGS = ("pl", "en")
 DEFAULTS = dict(enabled=True, on_watch=True, on_kev=True, on_score=True, min_score=70, daily_cap=30,
-                report=True, lang="pl")
-FLAGS = ("enabled", "on_watch", "on_kev", "on_score", "report")
+                report=True, weekly=True, lang="pl")
+FLAGS = ("enabled", "on_watch", "on_kev", "on_score", "report", "weekly")
+TREND_LINE = 3                # rising names in the daily report
+WEEK_TRENDS = 5               # rising / new names in the weekly report
 START_LIMIT = 5               # /start attempts per chat ...
 START_WINDOW = 3600           # ... per hour
 _starts = {}                  # chat id -> times of recent /start attempts (memory of the server process)
@@ -69,14 +73,19 @@ T = {
             "i w raporcie dziennym.",
         report_title="Raport dnia {day}", report_sub="Najważniejsze historie: {n} z {total}",
         report_empty="Tego dnia nie pojawiły się żadne nowe historie.",
+        rising="📈 Rośnie", new="🆕 Nowe",
+        week_title="Raport tygodnia {start} – {end}",
+        week_stats="{articles} · {stories} · {sources} · watchlista: {watch}",
+        week_trends="Trendy (vs poprzedni tydzień)", week_top="Najważniejsze historie: {n} z {total}",
+        week_empty="W tym tygodniu nie pojawiły się żadne nowe historie.",
         test="✅ Test: powiadomienia z Cyber News Dashboard działają.",
         linked="✅ Połączono z profilem <b>{name}</b>. Tutaj będą przychodzić alerty i raport dzienny.\n\n"
-               "Komendy: /raport – raport za poprzedni dzień.",
+               "Komendy: /raport – raport za poprzedni dzień, /tydzien – raport za poprzedni tydzień.",
         relinked="⚠️ Profil <b>{name}</b> został połączony z innym czatem Telegram. Tutaj nie będą już przychodzić "
                  "alerty. Jeśli to nie Ty, zmień hasło w dashboardzie i odłącz tamten czat.",
         unlinked="Ten czat został odłączony od profilu <b>{name}</b>. Alerty i raporty nie będą już tu przychodzić.",
         not_linked="Ten czat nie jest połączony z dashboardem. Połącz go w dashboardzie: Config → Telegram alerts.",
-        help="Bot Cyber News Dashboard.\n\n/raport – raport za poprzedni dzień\n\n"
+        help="Bot Cyber News Dashboard.\n\n/raport – raport za poprzedni dzień\n/tydzien – raport za poprzedni tydzień\n\n"
              "Ustawienia alertów zmienisz w dashboardzie: Config → Telegram alerts."),
     "en": dict(
         score="Score", reason="Why", also="Also", kev="CISA KEV", score_rule="score ≥ {min}",
@@ -88,14 +97,19 @@ T = {
         cap="Daily alert limit reached ({cap}). Today's other stories are in the dashboard and in the daily report.",
         report_title="Daily report {day}", report_sub="Top stories: {n} of {total}",
         report_empty="No new stories that day.",
+        rising="📈 Rising", new="🆕 New",
+        week_title="Weekly report {start} – {end}",
+        week_stats="{articles} · {stories} · {sources} · watchlist: {watch}",
+        week_trends="Trends (vs the week before)", week_top="Top stories: {n} of {total}",
+        week_empty="No new stories this week.",
         test="✅ Test: Cyber News Dashboard notifications work.",
         linked="✅ Linked to the profile <b>{name}</b>. Alerts and the daily report will arrive here.\n\n"
-               "Commands: /report – report for the previous day.",
+               "Commands: /report – report for the previous day, /week – report for the previous week.",
         relinked="⚠️ The profile <b>{name}</b> was linked to another Telegram chat. Alerts will no longer arrive "
                  "here. If this was not you, change your dashboard password and disconnect that chat.",
         unlinked="This chat was disconnected from the profile <b>{name}</b>. Alerts and reports will no longer arrive here.",
         not_linked="This chat is not linked to the dashboard. Link it in the dashboard: Config → Telegram alerts.",
-        help="Cyber News Dashboard bot.\n\n/report – report for the previous day\n\n"
+        help="Cyber News Dashboard bot.\n\n/report – report for the previous day\n/week – report for the previous week\n\n"
              "Alert settings are in the dashboard: Config → Telegram alerts."),
 }
 
@@ -119,6 +133,11 @@ def ensure_schema(con):
         chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, user_id INTEGER NOT NULL, kind TEXT NOT NULL,
         best_url TEXT, urls TEXT, imp INTEGER, read INTEGER, ts INTEGER NOT NULL,
         PRIMARY KEY(chat_id, message_id))""")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(alert_settings)")}
+    if "weekly" not in cols:
+        con.execute("ALTER TABLE alert_settings ADD COLUMN weekly INTEGER NOT NULL DEFAULT 1")
+    if "week_day" not in cols:
+        con.execute("ALTER TABLE alert_settings ADD COLUMN week_day TEXT")
     con.commit()
 
 
@@ -139,12 +158,12 @@ def delete_user(con, uid):
 # ---------- settings ----------
 
 def get_settings(con, uid):
-    row = con.execute("SELECT enabled, on_watch, on_kev, on_score, min_score, daily_cap, report, lang, report_day, "
-                      "cap_day FROM alert_settings WHERE user_id = ?", (uid,)).fetchone()
+    row = con.execute("SELECT enabled, on_watch, on_kev, on_score, min_score, daily_cap, report, weekly, lang, "
+                      "report_day, cap_day, week_day FROM alert_settings WHERE user_id = ?", (uid,)).fetchone()
     if not row:
-        return dict(DEFAULTS, report_day=None, cap_day=None)
-    out = dict(zip(("enabled", "on_watch", "on_kev", "on_score", "min_score", "daily_cap", "report", "lang",
-                    "report_day", "cap_day"), row))
+        return dict(DEFAULTS, report_day=None, cap_day=None, week_day=None)
+    out = dict(zip(("enabled", "on_watch", "on_kev", "on_score", "min_score", "daily_cap", "report", "weekly", "lang",
+                    "report_day", "cap_day", "week_day"), row))
     for k in FLAGS:
         out[k] = bool(out[k])
     if out["lang"] not in LANGS:
@@ -181,9 +200,9 @@ def save_settings(con, uid, p):
     new["lang"] = lang
     _ensure_settings(con, uid)
     con.execute("UPDATE alert_settings SET enabled=?, on_watch=?, on_kev=?, on_score=?, min_score=?, daily_cap=?, "
-                "report=?, lang=? WHERE user_id=?",
+                "report=?, weekly=?, lang=? WHERE user_id=?",
                 (int(new["enabled"]), int(new["on_watch"]), int(new["on_kev"]), int(new["on_score"]),
-                 new["min_score"], new["daily_cap"], int(new["report"]), new["lang"], uid))
+                 new["min_score"], new["daily_cap"], int(new["report"]), int(new["weekly"]), new["lang"], uid))
     return get_settings(con, uid)
 
 
@@ -463,13 +482,26 @@ def _e(s):
     return html.escape(str(s or ""), quote=True)
 
 
-def _n_sources(n, lang):
-    if lang == "en":
-        return f"{n} source" + ("" if n == 1 else "s")
+WORDS = {
+    "pl": dict(source=("źródło", "źródła", "źródeł"), article=("artykuł", "artykuły", "artykułów"),
+               story=("historia", "historie", "historii")),
+    "en": dict(source=("source", "sources", "sources"), article=("article", "articles", "articles"),
+               story=("story", "stories", "stories")),
+}
+
+
+def _count(n, word, lang):
+    """'1 źródło', '3 źródła', '5 źródeł' / '1 source', '3 sources'."""
+    one, few, many = WORDS[lang][word]
     if n == 1:
-        return "1 źródło"
-    few = n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14)
-    return f"{n} źródła" if few else f"{n} źródeł"
+        return f"1 {one}"
+    if lang == "pl" and n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return f"{n} {few}"
+    return f"{n} {many}"
+
+
+def _n_sources(n, lang):
+    return _count(n, "source", lang)
 
 
 def _meta(story, lang):
@@ -674,6 +706,9 @@ def report_chunks(con, kev, day, lang):
     if not top:
         return [f"{head}\n\n{_e(L['report_empty'])}"]
     head += "\n" + _e(L["report_sub"].format(n=len(top), total=len(all_stories)))
+    line = trend_line(con, day, lang)
+    if line:
+        head += "\n" + line
     chunks, cur = [], head
     for n, s in enumerate(top, 1):
         ex = excerpt(s, sentences=1)
@@ -685,6 +720,112 @@ def report_chunks(con, kev, day, lang):
             cur += "\n\n" + block
     chunks.append(cur)
     return chunks
+
+
+def _names(rows, show_delta):
+    return ", ".join(_e(r["label"]) + (f" ({trends.delta(r)})" if show_delta else f" ({r['cur']})") for r in rows)
+
+
+def trend_line(con, day, lang):
+    """'📈 Rising: Ivanti (+5), Akira (+3)' for the week ending with `day`, or '' when nothing rises."""
+    try:
+        t = trends.compute(con, day + timedelta(days=1), series_days=0, top=TREND_LINE)
+    except Exception:  # a report without the line is better than no report
+        return ""
+    return f"{T[lang]['rising']}: {_names(t['rising'], True)}" if t["rising"] else ""
+
+
+def _chunked(head, blocks):
+    chunks, cur = [], head
+    for block in blocks:
+        if len(cur) + 2 + len(block) > MSG_LIMIT:
+            chunks.append(cur)
+            cur = block
+        else:
+            cur += "\n\n" + block
+    chunks.append(cur)
+    return chunks
+
+
+def monday(d):
+    return d - timedelta(days=d.weekday())
+
+
+def last_week(now=None):
+    """Monday of the last complete week (Monday - Sunday)."""
+    return monday(_day(now or time.time())) - timedelta(days=7)
+
+
+def week_chunks(con, kev, start, lang, uid=None):
+    """The weekly report for the week starting on Monday `start`."""
+    L = T[lang]
+    end = start + timedelta(days=7)
+    all_stories = stories(con, kev, _midnight(start), _midnight(end))
+    head = f"🗓 <b>{_e(L['week_title'].format(start=_fmt_day(start, lang), end=_fmt_day(end - timedelta(days=1), lang)))}</b>"
+    if not all_stories:
+        return [f"{head}\n\n{_e(L['week_empty'])}"]
+    rx, terms = None, []
+    if uid is not None:
+        terms = _watch(con, uid)
+        rx = intel.watch_regex(terms)
+    watched = sum(1 for s in all_stories if rx and story_hits(s, rx, terms))
+    articles = sum(len(s["items"]) for s in all_stories)
+    sources = len({i["source"] for s in all_stories for i in s["items"]})
+    head += "\n" + _e(L["week_stats"].format(articles=_count(articles, "article", lang),
+                                             stories=_count(len(all_stories), "story", lang),
+                                             sources=_count(sources, "source", lang), watch=watched if terms else "–"))
+    try:
+        t = trends.compute(con, end, series_days=0, top=WEEK_TRENDS)
+    except Exception:
+        t = dict(rising=[], new=[])
+    if t["rising"] or t["new"]:
+        lines = [f"<b>{_e(L['week_trends'])}</b>"]
+        if t["rising"]:
+            lines.append(f"{L['rising']}: {_names(t['rising'], True)}")
+        if t["new"]:
+            lines.append(f"{L['new']}: {_names(t['new'], False)}")
+        head += "\n\n" + "\n".join(lines)
+    top = sorted(all_stories, key=lambda s: (-s["score"], -s["n_sources"], s["first"]))[:REPORT_TOP]
+    head += f"\n\n<b>{_e(L['week_top'].format(n=len(top), total=len(all_stories)))}</b>"
+    blocks = []
+    for n, s in enumerate(top, 1):
+        ex = excerpt(s, sentences=1)
+        blocks.append(f"{n}. <b>{_link(s['best'])}</b>\n" + (f"{_e(ex)}\n" if ex else "") + f"<i>{_e(_meta(s, lang))}</i>")
+    return _chunked(head, blocks)
+
+
+def send_week(con, uid, kev, start=None, scheduled=False, now=None, sleep=time.sleep):
+    """Send the weekly report (default: the last complete week). A scheduled one records the week as done."""
+    now = now or int(time.time())
+    chat = _linked_chat(con, uid)
+    start = start or last_week(now)
+    st = get_settings(con, uid)
+    for n, text in enumerate(week_chunks(con, kev, start, st["lang"], uid)):
+        if n:
+            sleep(SEND_GAP)
+        _retry(lambda: tg.send_message(chat["chat_id"], text), sleep)
+    if scheduled:
+        _ensure_settings(con, uid)
+        con.execute("UPDATE alert_settings SET week_day = ? WHERE user_id = ?", (start.isoformat(), uid))
+    con.commit()
+    return start
+
+
+def due_weeks(con, now=None):
+    """Users whose report for the last complete week has not been sent yet."""
+    week = last_week(now).isoformat()
+    due = []
+    for uid, chat_id in con.execute("SELECT user_id, chat_id FROM telegram_chats").fetchall():
+        st = get_settings(con, uid)
+        if not st["weekly"] or not chat_allowed(chat_id):
+            continue
+        if not st["week_day"]:  # never set: start with the next Monday
+            _ensure_settings(con, uid)
+            con.execute("UPDATE alert_settings SET week_day = ? WHERE user_id = ?", (week, uid))
+            con.commit()
+        elif st["week_day"] < week:
+            due.append(uid)
+    return due
 
 
 def send_report(con, uid, kev, day=None, scheduled=False, now=None, sleep=time.sleep):
@@ -850,6 +991,9 @@ def handle_update(con, upd, kev, now=None):
     if cmd in ("/raport", "/report"):
         for uid in users:
             send_report(con, uid, kev)
+    elif cmd in ("/tydzien", "/tydzień", "/week"):
+        for uid in users:
+            send_week(con, uid, kev)
     elif cmd in ("/start", "/help"):
         tg.send_message(chat_id, _e(T[get_settings(con, users[0])["lang"]]["help"]))
 
@@ -869,5 +1013,5 @@ def status(con, uid):
                 chat=dict(title=chat["title"], linked=chat["linked"], error=chat["error"], id=chat["chat_id"],
                           allowed=chat_allowed(chat["chat_id"])) if chat else None,
                 allowlist=allowed_chats() is not None,
-                settings={k: v for k, v in st.items() if k not in ("report_day", "cap_day")},
+                settings={k: v for k, v in st.items() if k not in ("report_day", "cap_day", "week_day")},
                 report_day=st["report_day"], base_url=public_url(con), sent_today=sent_today(con, uid))
