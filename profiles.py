@@ -4,7 +4,8 @@
 * A dashboard is a named selection of sources. A dashboard with ``all_sources`` follows the
   full source list, including sources added later. A dashboard with ``watch_only`` shows only the
   news that match the owner's watchlist.
-* Each user has a watchlist: keywords / names / tags whose news are highlighted (never notified).
+* Each user has a watchlist: keywords / names / tags whose news are highlighted (and, with Telegram
+  alerts on, sent to the user's chat: see alerts.py).
 * The source list itself (feeds.yml + feeds.local.yml) is shared by everyone.
 
 Profiles are NOT a security boundary: they only separate who sees what. Anyone who can open the

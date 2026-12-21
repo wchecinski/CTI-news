@@ -11,6 +11,7 @@ Environment:
   ALLOW_PRIVATE_URLS  set to 1 to let the UI add sources on private/LAN addresses
   NVD_API_KEY         optional NVD API key: CVSS scores for more CVEs per update
   CVE_ENRICH          set to 0 to skip EPSS / CVSS lookups
+  TELEGRAM_BOT_TOKEN  token of your Telegram bot (from @BotFather): turns on Telegram alerts and the daily report
 """
 import argparse
 import ipaddress
@@ -22,14 +23,20 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import alerts
 import cyber_dashboard as cd
 import profiles
+import telegram as tg
 
 MAX_BODY = 1_000_000
 SCHEDULER_TICK = max(1, int(os.environ.get("SCHEDULER_TICK", "20")))
 ALLOWED_SUFFIXES = (".lan", ".local", ".home", ".home.arpa", ".ts.net")
 UPDATE_LOCK = threading.Lock()   # held while an update runs
 CONFIG_LOCK = threading.Lock()   # serialises edits of feeds.local.yml
+REPORT_LOCK = threading.Lock()   # held while the daily reports are being sent
+BUTTON_LOCK = threading.Lock()   # serialises updates of Telegram buttons
+REPORT_RETRY = 15 * 60           # a report that failed is tried again after this many seconds
+_report_failed = {}              # user id -> time of the last failed report
 
 
 class ApiError(Exception):
@@ -72,6 +79,29 @@ def start_update(only=None):
     threading.Thread(target=job, daemon=True).start()
 
 
+def current_kev():
+    """KEV ids from memory, or fetched when the server has not loaded them yet."""
+    return cd.cached_kev() or cd.load_kev()
+
+
+def sync_buttons(uid, urls):
+    """The dashboard changed read / Important flags: update the buttons of Telegram messages about those stories."""
+    if not tg.configured() or not urls:
+        return
+
+    def job():
+        with BUTTON_LOCK:
+            con = db()
+            try:
+                alerts.refresh_buttons(con, uid, urls)
+            except Exception as e:
+                print(f"[!] telegram buttons: {e}")
+            finally:
+                con.close()
+
+    threading.Thread(target=job, daemon=True).start()
+
+
 def find_source(name):
     return next((s for s in cd.load_config() if s["name"] == name), None)
 
@@ -96,11 +126,15 @@ def _set_flags(table, uid, urls, flag):
 
 
 def api_read(p, uid):
-    return _set_flags("user_read", uid, p["urls"], bool(p["read"]))
+    out = _set_flags("user_read", uid, p["urls"], bool(p["read"]))
+    sync_buttons(uid, [u for u in p["urls"] if isinstance(u, str)])
+    return out
 
 
 def api_important(p, uid):
-    return _set_flags("user_important", uid, p["urls"], bool(p["important"]))
+    out = _set_flags("user_important", uid, p["urls"], bool(p["important"]))
+    sync_buttons(uid, [u for u in p["urls"] if isinstance(u, str)])
+    return out
 
 
 def api_settings(p):
@@ -244,7 +278,9 @@ def api_user_rename(p):
 
 
 def api_user_delete(p):
-    run_profiles(profiles.delete_user, int(p["id"]))
+    uid = int(p["id"])
+    run_profiles(profiles.delete_user, uid)
+    run_alerts(alerts.delete_user, uid)
     return {"ok": True}
 
 
@@ -267,7 +303,67 @@ def api_dash_delete(p, uid):
 
 def api_watch(p, uid):
     terms = run_profiles(profiles.set_watch, uid, p.get("terms", ""))
+    run_alerts(alerts.baseline, uid, current_kev())  # new terms do not resend the news of the last days
     return {"ok": True, "terms": terms}
+
+
+# ---------- Telegram alerts ----------
+
+def run_alerts(fn, *args):
+    """Run an alerts.* function in its own transaction and translate its errors to HTTP errors."""
+    con = db()
+    try:
+        with con:
+            return fn(con, *args)
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    except tg.TelegramError as e:
+        raise ApiError(502, f"Telegram: {e.description}")
+    finally:
+        con.close()
+
+
+def _need_bot():
+    if not tg.configured():
+        raise ApiError(400, "Telegram is not set up: set TELEGRAM_BOT_TOKEN on the server and restart it (see README)")
+
+
+def api_alerts_settings(p, uid):
+    def save(con):
+        if "base_url" in p:
+            alerts.set_public_url(con, p["base_url"])
+        alerts.save_settings(con, uid, p)
+        alerts.baseline(con, uid, current_kev())  # changed rules apply to news from now on
+
+    run_alerts(save)
+    return dict(run_alerts(alerts.status, uid), ok=True)
+
+
+def api_alerts_link(p, uid):
+    _need_bot()
+    code = run_alerts(alerts.new_code, uid)
+    try:
+        url = alerts.link_url(code)
+    except tg.TelegramError as e:
+        raise ApiError(502, f"Telegram: {e.description}")
+    return {"ok": True, "code": code, "url": url, "expires_in": alerts.CODE_TTL}
+
+
+def api_alerts_unlink(p, uid):
+    run_alerts(alerts.unlink, uid)
+    return {"ok": True}
+
+
+def api_alerts_test(p, uid):
+    _need_bot()
+    run_alerts(alerts.send_test, uid)
+    return {"ok": True}
+
+
+def api_alerts_report(p, uid):
+    _need_bot()
+    day = run_alerts(lambda con: alerts.send_report(con, uid, current_kev()))
+    return {"ok": True, "day": day.isoformat()}
 
 
 # path -> (handler, needs_user). Handlers that need a user also receive the user id.
@@ -280,6 +376,9 @@ ROUTES = {
     "/api/settings": (api_settings, False), "/api/sources": (api_add, False),
     "/api/sources/toggle": (api_toggle, False), "/api/sources/remove": (api_remove, False),
     "/api/update": (api_update, False),
+    "/api/alerts/settings": (api_alerts_settings, True), "/api/alerts/link": (api_alerts_link, True),
+    "/api/alerts/unlink": (api_alerts_unlink, True), "/api/alerts/test": (api_alerts_test, True),
+    "/api/alerts/report": (api_alerts_report, True),
 }
 
 
@@ -346,6 +445,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"terms": profiles.get_watch(con, uid)})
             finally:
                 con.close()
+        elif path == "/api/alerts":
+            self._send(200, run_alerts(alerts.status, self._user()))
         elif path == "/api/users":
             con = db()
             try:
@@ -444,9 +545,92 @@ def scheduler():
                     start_update()
                 except ApiError:
                     pass  # an update is already running
+            if tg.configured() and not REPORT_LOCK.locked():
+                con = db()
+                try:
+                    due = alerts.due_reports(con)
+                finally:
+                    con.close()
+                if any(time.time() - _report_failed.get(u, 0) >= REPORT_RETRY for u in due):
+                    threading.Thread(target=send_daily_reports, daemon=True).start()
         except Exception as e:
             print(f"[!] scheduler: {e}")
         time.sleep(SCHEDULER_TICK)
+
+
+def send_daily_reports():
+    """After midnight: fetch the news once more (if no update ran since midnight), then send yesterday's reports."""
+    if not REPORT_LOCK.acquire(blocking=False):
+        return
+    try:
+        con = db()
+        try:
+            mins = cd.get_refresh_minutes(con)
+            last = int(cd.get_setting(con, "last_run", 0) or 0)
+        finally:
+            con.close()
+        if mins > 0 and last < alerts._midnight(alerts._day(time.time())) and UPDATE_LOCK.acquire(timeout=900):
+            try:
+                cd.run_update()
+            except Exception as e:
+                print(f"[!] update before the daily report failed: {e}")
+            finally:
+                UPDATE_LOCK.release()
+        con = db()
+        try:
+            for uid in alerts.due_reports(con):
+                if time.time() - _report_failed.get(uid, 0) < REPORT_RETRY:
+                    continue
+                try:
+                    day = alerts.send_report(con, uid, current_kev(), scheduled=True)
+                    cd.log(con, "alerts", "info", f"daily report for {day.isoformat()} sent (user {uid})")
+                    _report_failed.pop(uid, None)
+                except Exception as e:
+                    _report_failed[uid] = time.time()
+                    cd.log(con, "alerts", "error", f"daily report (user {uid}): {e}")
+                con.commit()
+        finally:
+            con.close()
+    finally:
+        REPORT_LOCK.release()
+
+
+def telegram_loop():
+    """Long polling: receives /start codes, /raport and button presses. Outgoing HTTPS only, no open ports."""
+    con = db()
+    try:
+        offset = int(cd.get_setting(con, "tg_offset", 0) or 0)
+    finally:
+        con.close()
+    wait, last_error = 0, None
+    while True:
+        try:
+            updates = tg.get_updates(offset, timeout=30)
+            wait, last_error = 0, None
+        except tg.TelegramError as e:
+            if str(e) != last_error:  # log each new problem once, not every retry
+                last_error = str(e)
+                print(f"[!] telegram: {e}")
+                con = db()
+                try:
+                    with con:
+                        cd.log(con, "telegram", "error", f"getUpdates: {e}")
+                finally:
+                    con.close()
+            wait = min(300, wait * 2 or 5)
+            time.sleep(e.retry_after or wait)
+            continue
+        for upd in updates or []:
+            offset = max(offset, int(upd.get("update_id", 0)) + 1)
+            con = db()
+            try:
+                alerts.handle_update(con, upd, current_kev())
+            except Exception as e:
+                print(f"[!] telegram update: {type(e).__name__}: {e}")
+            finally:
+                cd.set_setting(con, "tg_offset", offset)
+                con.commit()
+                con.close()
 
 
 def main():
@@ -459,6 +643,9 @@ def main():
     threading.Thread(target=rebuild_page, daemon=True).start()
     if os.environ.get("NO_SCHEDULER") != "1":
         threading.Thread(target=scheduler, daemon=True).start()
+    if tg.configured():
+        threading.Thread(target=telegram_loop, daemon=True).start()
+        print("Telegram alerts: on")
     print(f"Serving on http://{args.host}:{args.port}")
     ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
 
