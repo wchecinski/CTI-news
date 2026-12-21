@@ -13,7 +13,8 @@ A self-hosted aggregator for cybersecurity news. It collects articles from RSS f
 - **One card per story:** the same news from several outlets is grouped, with links to every source.
 - **Entities:** threat actors (with aliases), malware, vendors and MITRE ATT&CK techniques, from an editable `entities.yml`. Click one to filter and see its 30-day timeline.
 - **Watchlist:** your keywords (`Lazarus, Scattered Spider, php2shell`) are highlighted everywhere and can get their own dashboard.
-- **Telegram alerts:** one message per story (CISA KEV, watchlist match or high score) with a short summary, ★ Important / ✓ Read buttons that sync with the dashboard, and a daily report of the previous day after midnight.
+- **Trends:** what is rising this week, which actors, malware and vendors are new, what gets the most coverage, and your watchlist over time, with charts up to a year back.
+- **Telegram alerts:** one message per story (CISA KEV, watchlist match or high score) with a short summary, ★ Important / ✓ Read buttons that sync with the dashboard, a daily report after midnight and a weekly report on Mondays.
 - **Accounts and dashboards:** a login per user, admin and user roles, dashboards with their own source selections, read and Important (★) flags, synced across devices.
 - **Config tab:** per-source status, error messages and fetch log; add sources and set the refresh interval from the browser.
 
@@ -66,6 +67,19 @@ Add them in the **Config** tab, or in `feeds.yml`:
 
 EPSS comes from FIRST.org and CVSS from NVD, cached in `news.db`. Without an NVD API key a run looks up 8 new CVEs; set `NVD_API_KEY` for 40, or `CVE_ENRICH=0` to skip lookups.
 
+## Trends
+
+The **Trends** tab compares the last 7 days with the 7 days before, for vendors, threat actors, malware, ATT&CK techniques, CVEs, tags and your watchlist terms:
+
+- **Rising:** at least 3 stories this week and more than the week before.
+- **New:** actors, malware and vendors not seen in the 30 days before the week.
+- **Loudest:** the most articles this week.
+- **Your watchlist:** each term this week vs the week before.
+
+A story counts once, however many outlets cover it; the article count shows how widely it was covered. Each row has a chart of stories per day (30 days, 90 days or a year). Click a name to see its news.
+
+The counts are kept for a year in the `trend_daily` table, so the charts reach further back than the articles themselves (30 days). On the first run they are filled from the articles already in the database; new watchlist terms are counted back the same way.
+
 ## Telegram alerts
 
 1. In Telegram, talk to **@BotFather**, send `/newbot` and copy the token.
@@ -78,7 +92,8 @@ What you get:
 - The summary is the feed excerpt, cleaned and cut to 1-2 sentences, in the language of the source. The message language setting (Polish or English) changes the labels and buttons only.
 - **No duplicates:** a story is announced once, however many outlets cover it. If it later gets a new reason (its CVE is added to KEV, the score rises) an update is sent as a reply to the first message. Linking a chat or changing the rules or the watchlist never resends older news.
 - **★ Important / ✓ Read buttons** set the same flags as the dashboard, and changes made in the dashboard update the buttons.
-- **Daily report** after midnight (server time zone): the top 10 stories of the previous day. `/raport` (or `/report`) in the chat sends it on demand.
+- **Daily report** after midnight (server time zone): the top 10 stories of the previous day and a line with what is rising. `/raport` (or `/report`) in the chat sends it on demand.
+- **Weekly report** on Monday after midnight: the numbers of the previous week (articles, stories, sources, watchlist hits), what rose and what was new, and its top 10 stories. `/tydzien` (or `/week`) sends it on demand. Both reports can be switched off.
 - A daily limit (30 by default) stops floods; stories over the limit stay in the dashboard and the report.
 
 Who can use the bot: anyone on Telegram can find and message a bot, so the server decides. Chats that are not linked get no answer at all (except to a valid link code), link codes are one-time and expire after 10 minutes, and a chat gets at most 5 link attempts an hour. To lock the bot to your own chats, put their ids in `TELEGRAM_ALLOWED_CHATS` (comma separated) in `/etc/cyber-dashboard.env`: the chat id is shown in **Config → Telegram alerts** once linked, and attempts from other chats appear in the log. If a profile is linked to another chat or disconnected, the previous chat gets a message. In @BotFather, `/setjoingroups` → Disable stops anyone adding the bot to groups.
@@ -119,8 +134,9 @@ Still keep it on your LAN or tailnet: never port-forward it or expose it with Ta
 cyber_dashboard.py   collect, store, render (also the CLI)
 intel.py             entities, CVE scores, importance score, story grouping, watchlist
 profiles.py          users, dashboards, watchlists
-alerts.py            Telegram alerts, deduplication, buttons, daily report
+alerts.py            Telegram alerts, deduplication, buttons, daily and weekly reports
 auth.py              accounts, passwords, sessions, login throttling, roles
+trends.py            daily mention counts, rising / new / loudest
 telegram.py          minimal Telegram Bot API client (stdlib only)
 server.py            web server, API, scheduler, Telegram polling (stdlib only)
 tests/               pytest tests (pip install pytest; python -m pytest)

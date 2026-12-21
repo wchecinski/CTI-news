@@ -34,6 +34,7 @@ import auth
 import cyber_dashboard as cd
 import profiles
 import telegram as tg
+import trends
 
 MAX_BODY = 1_000_000
 SCHEDULER_TICK = max(1, int(os.environ.get("SCHEDULER_TICK", "20")))
@@ -43,7 +44,8 @@ CONFIG_LOCK = threading.Lock()   # serialises edits of feeds.local.yml
 REPORT_LOCK = threading.Lock()   # held while the daily reports are being sent
 BUTTON_LOCK = threading.Lock()   # serialises updates of Telegram buttons
 REPORT_RETRY = 15 * 60           # a report that failed is tried again after this many seconds
-_report_failed = {}              # user id -> time of the last failed report
+_report_failed = {}              # (kind, user id) -> time of the last failed report
+TREND_LOCK = threading.Lock()    # one trend recount at a time
 
 
 class ApiError(Exception):
@@ -352,6 +354,7 @@ def api_dash_delete(p, uid):
 def api_watch(p, uid):
     terms = run_profiles(profiles.set_watch, uid, p.get("terms", ""))
     run_alerts(alerts.baseline, uid, current_kev())  # new terms do not resend the news of the last days
+    threading.Thread(target=recount_trends, daemon=True).start()
     return {"ok": True, "terms": terms}
 
 
@@ -455,8 +458,28 @@ def api_alerts_test(p, uid):
 
 def api_alerts_report(p, uid):
     _need_bot()
+    if p.get("kind") == "week":
+        start = run_alerts(lambda con: alerts.send_week(con, uid, current_kev()))
+        return {"ok": True, "week": start.isoformat()}
     day = run_alerts(lambda con: alerts.send_report(con, uid, current_kev()))
     return {"ok": True, "day": day.isoformat()}
+
+
+def recount_trends():
+    """In the background: new watchlist terms are counted over the news still in the database."""
+    if not TREND_LOCK.acquire(blocking=False):
+        return
+    try:
+        con = db()
+        try:
+            trends.rebuild(con)
+            con.commit()
+        finally:
+            con.close()
+    except Exception as e:
+        print(f"[!] trends: {e}")
+    finally:
+        TREND_LOCK.release()
 
 
 # path -> (handler, access). Access:
@@ -599,6 +622,15 @@ class Handler(BaseHTTPRequestHandler):
             con = db()
             try:
                 self._send(200, {"terms": profiles.get_watch(con, uid)})
+            finally:
+                con.close()
+        elif path == "/api/trends":
+            days = int(qs.get("days", ["30"])[0])
+            if days not in trends.SERIES_DAYS:
+                raise ApiError(400, "days must be one of " + ", ".join(map(str, trends.SERIES_DAYS)))
+            con = db()
+            try:
+                self._send(200, trends.compute(con, series_days=days, watch_terms=profiles.get_watch(con, uid)))
             finally:
                 con.close()
         elif path == "/api/alerts":
@@ -781,10 +813,10 @@ def scheduler():
             if tg.configured() and not REPORT_LOCK.locked():
                 con = db()
                 try:
-                    due = alerts.due_reports(con)
+                    due = [("day", u) for u in alerts.due_reports(con)] + [("week", u) for u in alerts.due_weeks(con)]
                 finally:
                     con.close()
-                if any(time.time() - _report_failed.get(u, 0) >= REPORT_RETRY for u in due):
+                if any(time.time() - _report_failed.get(k, 0) >= REPORT_RETRY for k in due):
                     threading.Thread(target=send_daily_reports, daemon=True).start()
         except Exception as e:
             print(f"[!] scheduler: {e}")
@@ -792,7 +824,7 @@ def scheduler():
 
 
 def send_daily_reports():
-    """After midnight: fetch the news once more (if no update ran since midnight), then send yesterday's reports."""
+    """After midnight: fetch the news once more (if no update ran since midnight), then send the due daily and weekly reports."""
     if not REPORT_LOCK.acquire(blocking=False):
         return
     try:
@@ -811,16 +843,22 @@ def send_daily_reports():
                 UPDATE_LOCK.release()
         con = db()
         try:
-            for uid in alerts.due_reports(con):
-                if time.time() - _report_failed.get(uid, 0) < REPORT_RETRY:
+            jobs = [("day", u) for u in alerts.due_reports(con)] + [("week", u) for u in alerts.due_weeks(con)]
+            for key in jobs:
+                kind, uid = key
+                if time.time() - _report_failed.get(key, 0) < REPORT_RETRY:
                     continue
+                name = "daily" if kind == "day" else "weekly"
                 try:
-                    day = alerts.send_report(con, uid, current_kev(), scheduled=True)
-                    cd.log(con, "alerts", "info", f"daily report for {day.isoformat()} sent (user {uid})")
-                    _report_failed.pop(uid, None)
+                    if kind == "day":
+                        sent = alerts.send_report(con, uid, current_kev(), scheduled=True)
+                    else:
+                        sent = alerts.send_week(con, uid, current_kev(), scheduled=True)
+                    cd.log(con, "alerts", "info", f"{name} report for {sent.isoformat()} sent (user {uid})")
+                    _report_failed.pop(key, None)
                 except Exception as e:
-                    _report_failed[uid] = time.time()
-                    cd.log(con, "alerts", "error", f"daily report (user {uid}): {e}")
+                    _report_failed[key] = time.time()
+                    cd.log(con, "alerts", "error", f"{name} report (user {uid}): {e}")
                 con.commit()
         finally:
             con.close()

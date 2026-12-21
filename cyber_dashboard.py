@@ -15,6 +15,7 @@ import alerts
 import auth
 import intel
 import profiles
+import trends
 
 BASE = Path(__file__).resolve().parent
 CONFIG = BASE / "feeds.yml"
@@ -201,6 +202,7 @@ def init_db(path=DB):
     auth.ensure_schema(con)      # passwords, roles, sessions
     intel.ensure_schema(con)     # CVE score cache, story clusters
     alerts.ensure_schema(con)    # Telegram chats, alert rules, what was sent
+    trends.ensure_schema(con)    # daily mention counts
     return con
 
 
@@ -354,6 +356,11 @@ def run_update(only=None):
     enrich(con)
     merged = intel.update_clusters(con)
     log(con, "stories", "info", f"{merged} items grouped with the same story from another source")
+    con.commit()
+    try:
+        trends.rebuild(con, now)
+    except Exception as e:  # trends must never stop the page or the alerts
+        log(con, "trends", "error", f"{type(e).__name__}: {e}")
     con.commit()
     render(con, kev)
     send_alerts(con, kev)
@@ -509,7 +516,8 @@ def sample():
         "1": [dash(1, "Everything"), dash(2, "Watched", watch=True), dash(3, "Vendor blogs", ["Demo · RSS", "Demo · Sitemap"]),
               dash(4, "Local feeds", ["Demo · Scrape"])],
         "2": [dash(5, "Everything"), dash(6, "Only RSS", ["Demo · RSS"])]},
-        watch={"1": ["Lazarus", "Scattered Spider", "Ivanti"], "2": ["phishing", "Mirai"]}, built=now)
+        watch={"1": ["Lazarus", "Scattered Spider", "Ivanti"], "2": ["phishing", "Mirai"]}, built=now,
+        trends=trends.demo(now))
     render(con, {"CVE-2026-00001", "CVE-2026-00007"}, banner="Sample data: fictional headlines, sources and users, layout preview only",
            cfg=cfg, demo=True, demo_state=demo_state)
 
@@ -734,6 +742,16 @@ input.num,.row>input.num{width:80px;flex:none;min-width:0;padding:4px 8px}.ind{m
 .aform{border-top:1px solid var(--bd);margin-top:10px;padding-top:4px}.aform.off .ind{opacity:.55}
 .sess{display:flex;align-items:center;gap:6px;padding:5px 0;border-bottom:1px solid var(--bd);font-size:.85rem}.sess .nm{flex:1}
 .urow input.pwin{width:auto;flex:1;min-width:120px;padding:4px 8px}
+.tvbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;font-size:.85rem;color:var(--mute)}.tvbar select{margin-left:auto}
+.tgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}.tgrid .box{margin:0}
+.trow{display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--bd);font-size:.88rem}.trow:last-child{border-bottom:0}
+.trow .tn{flex:1;min-width:0;text-align:left;background:none;border:0;padding:0;font:inherit;color:var(--fg);cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.trow .tn:hover{color:var(--acc);text-decoration:underline}
+.tk{font-size:.68rem;border:1px solid var(--bd);border-radius:4px;padding:0 5px;color:var(--mute);flex:none}
+.tk.actor{border-color:var(--actor);color:var(--actor)}.tk.malware{border-color:var(--malw);color:var(--malw)}.tk.technique{border-color:var(--tech);color:var(--tech)}
+.tk.cve{border-color:var(--kev);color:var(--kev)}.tk.watch{border-color:var(--watch);color:var(--watch)}
+.tv{font-variant-numeric:tabular-nums;flex:none;text-align:right;min-width:64px}.tv .up{color:var(--kev);font-weight:600}.tv .dn{color:var(--mute)}
+.spark{flex:none;width:120px;height:24px;color:var(--acc)}.spark rect{fill:currentColor;opacity:.45}.spark rect.c{opacity:1}
 code{font-family:ui-monospace,monospace;font-size:.85em;background:var(--bg);border:1px solid var(--bd);border-radius:4px;padding:0 4px}
 </style></head><body><main>
 <h1>Cyber News Dashboard</h1>
@@ -750,6 +768,9 @@ __BANNER__
 <div class="trend" id="trend"></div>
 <div class="entp" id="entPanel" hidden></div>
 <div id="list"></div>
+<section id="tvw" hidden>
+<div class="tvbar"><span id="tvInfo"></span><select id="tvDays" aria-label="Chart range"><option value="30">Charts: 30 days</option><option value="90">Charts: 90 days</option><option value="365">Charts: 1 year</option></select></div>
+<div id="tvBody"></div></section>
 <section id="cfg" hidden>
 <div class="cfgbar"><span id="cfgInfo"></span><button class="rd" id="upd" hidden>Update now</button></div>
 <div class="note" id="cfgMsg" hidden></div>
@@ -775,7 +796,7 @@ __BANNER__
 <div class="row"><textarea id="fWatch" rows="3" aria-label="Watchlist" placeholder="Lazarus, Scattered Spider, php2shell"></textarea></div>
 <div class="row"><button class="rd pri" id="fWatchSave">Save watchlist</button><button class="rd" id="fWatchDash" hidden>+ Create a "Watched" dashboard</button><span class="meta" id="watchInfo"></span></div></div>
 <div class="box" id="alertBox" hidden><b>Telegram alerts of <span id="alertOwner"></span></b>
-<div class="meta">One message per story when its CVE is in CISA KEV, it matches your watchlist or its score is high. The ★ / ✓ buttons in Telegram set the same flags as this dashboard. After midnight a report of the previous day arrives.</div>
+<div class="meta">One message per story when its CVE is in CISA KEV, it matches your watchlist or its score is high. The ★ / ✓ buttons in Telegram set the same flags as this dashboard. After midnight a report of the previous day arrives, on Mondays also one of the previous week.</div>
 <div id="alertBody"></div></div>
 <div class="box" id="dashBox" hidden><b>Dashboards of <span id="dashOwner"></span></b>
 <div class="meta">A dashboard shows only the sources you tick. The list of sources is shared by all users.</div>
@@ -795,7 +816,7 @@ __BANNER__
 let DATA=__DATA__, TAGS=__TAGS__;
 const DEMO=__DEMO__, DEMOSTATE=__DEMOSTATE__, EMBEDDED=DATA;
 const KEY="cnd:read", IKEY="cnd:imp", AKEY="cnd:auto", UKEY="cnd:user", DKEY="cnd:dash:", SKEY="cnd:sort";
-const VIEWS={all:"All",unread:"Not read",read:"Read",config:"Config"};
+const VIEWS={all:"All",unread:"Not read",read:"Read",trends:"Trends",config:"Config"};
 const EVERY=[[0,"Off (manual only)"],[10,"10 minutes"],[15,"15 minutes"],[30,"30 minutes"],[60,"1 hour"],[120,"2 hours"],[240,"4 hours"],[720,"12 hours"]];
 const AUTO_MS=30000, STATIC_RELOAD_MS=600000;
 let active=new Set(), q="", view="all", onlyImp=false, read=new Set(), important=new Set(), shown=[];
@@ -806,6 +827,7 @@ let WATCH=[], wrx=null, onlyWatch=false, topDay=false, ents=new Set(), G=[], GBY
 let sortBy=lsRaw0("cnd:sort")==="score"?"score":"new";
 let ALERTS=null, aDraft=null, aDirty=false, LINK=null, linkT=null;
 let ME=null, isAdmin=DEMO, resetFor=null;
+let TRENDS=null, tvDays=[30,90,365].includes(Number(lsRaw0("cnd:tvdays")))?Number(lsRaw0("cnd:tvdays")):30, tvErr="";
 const loadedAt=Date.now();
 function lsRaw0(k){try{return localStorage.getItem(k)}catch(e){return null}}
 const $=id=>document.getElementById(id);
@@ -858,7 +880,7 @@ function demoMe(){const u=USERS.find(x=>x.id===me)||{},now=Math.round(Date.now()
 if(DEMO&&DEMOSTATE)demoMe();
 function demoAlerts(){ALERTS={configured:true,bot:"demo_cti_bot",bot_error:null,base_url:"",sent_today:3,
   chat:{title:(USERS.find(u=>u.id===me)||{}).name||"demo",linked:Math.round(Date.now()/1000)-3*86400,error:null,id:123456789,allowed:true},allowlist:false,
-  settings:{enabled:true,on_watch:true,on_kev:true,on_score:true,min_score:70,daily_cap:30,report:true,lang:"pl"}};aDraft=null;aDirty=false}
+  settings:{enabled:true,on_watch:true,on_kev:true,on_score:true,min_score:70,daily_cap:30,report:true,weekly:true,lang:"pl"}};aDraft=null;aDirty=false}
 read=new Set([...read].filter(u=>known.has(u)));
 important=new Set([...important].filter(u=>known.has(u)));
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -915,7 +937,7 @@ function push(urls,flag){if(synced)api("api/read",{urls,read:flag}).then(refresh
 function pushImp(urls,flag){if(synced)api("api/important",{urls,important:flag}).catch(()=>{})}
 async function loadItems(){
   try{const d=await getJSON("api/items"+(dash?"?dashboard="+dash:""));if(!Array.isArray(d.items))return;
-    setData(d.items,d.tags||[]);dataTs=d.updated||dataTs;loadedFor=me+":"+dash;render()}catch(e){}}
+    setData(d.items,d.tags||[]);dataTs=d.updated||dataTs;loadedFor=me+":"+dash;render();if(view==="trends")loadTrends()}catch(e){}}
 async function loadConfig(){
   try{CFG=await getJSON("api/config");editable=true;
     if(CFG.updating){wasUpdating=true;if(!poll)poll=setInterval(loadConfig,1500)}
@@ -931,7 +953,7 @@ async function switchUser(id){
   if(!DEMO)return;  // with a server the account comes from the login
   me=id;lsSet(UKEY,String(id));dash=null;active.clear();ents.clear();onlyImp=false;onlyWatch=false;drafts={};watchDirty=false;
   ALERTS=null;aDraft=null;aDirty=false;LINK=null;stopLinkPoll();
-  DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];syncDrafts();applyDemo();demoAlerts();demoMe();render()}
+  DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];syncDrafts();applyDemo();demoAlerts();demoMe();TRENDS=null;render();if(view==="trends")loadTrends()}
 // ---- auto-refresh
 async function tick(){
   if(document.hidden||DEMO)return;
@@ -942,7 +964,7 @@ async function tick(){
 function setAuto(on){
   auto=on;lsSet(AKEY,on?"1":"0");clearInterval(autoT);autoT=null;
   if(on){tick();autoT=setInterval(tick,AUTO_MS)}}
-function fromHash(){const h=location.hash.slice(1);view=VIEWS[h]?h:"all"}
+function fromHash(){const h=location.hash.slice(1);view=VIEWS[h]?h:"all";if(view==="trends")loadTrends()}
 // ---- Config tab
 function renderSched(){
   $("schedBox").hidden=!editable||!isAdmin;if(!editable||!isAdmin)return;
@@ -997,7 +1019,7 @@ function renderAlerts(force){
     (chat.allowed===false?`<div class="err">This chat is not in TELEGRAM_ALLOWED_CHATS: no alerts or reports are sent to it.</div>`:"")+
     (!A.allowlist?`<div class="meta">Tip: lock the bot to your chat by adding <code>TELEGRAM_ALLOWED_CHATS=${esc(chat.id)}</code> to the server's environment file (see README).</div>`:"")+
     (chat.error?`<div class="err">Last error: ${esc(chat.error)}</div>`:"")+
-    `<div class="row"><button class="rd" data-al="test">Send a test message</button><button class="rd" data-al="report">Send yesterday's report</button><button class="rd" data-al="unlink">Disconnect</button></div>`;
+    `<div class="row"><button class="rd" data-al="test">Send a test message</button><button class="rd" data-al="report">Send yesterday's report</button><button class="rd" data-al="week">Send last week's report</button><button class="rd" data-al="unlink">Disconnect</button></div>`;
   else if(LINK)h+=`<div class="row"><span>Open <a href="${esc(LINK.url)}" target="_blank" rel="noopener noreferrer">${esc(LINK.url)}</a> on your phone or computer and press <b>Start</b>.</span></div>
     <div class="meta">Or send <code>/start ${esc(LINK.code)}</code> to @${esc(A.bot||"your bot")}. The code is valid for 10 minutes; this box updates by itself once the chat is connected.</div>
     <div class="row"><button class="rd" data-al="cancel">Cancel</button></div>`;
@@ -1007,7 +1029,8 @@ function renderAlerts(force){
     ${ck("on_watch","Matches my watchlist"+(WATCH.length?"":" (the watchlist is empty)"),"ind")}
     <div class="chk ind"><label class="chk" style="margin:0"><input type="checkbox" data-af="on_score" ${s.on_score?"checked":""}> Score at least</label><input type="number" class="num" data-af="min_score" min="0" max="100" value="${Number(s.min_score)}" aria-label="Score threshold"></div>
     <div class="chk ind">At most <input type="number" class="num" data-af="daily_cap" min="1" max="200" value="${Number(s.daily_cap)}" aria-label="Daily limit"> alerts per day <span class="meta">(the rest stays in the dashboard and the report)</span></div>
-    ${ck("report","Daily report after midnight: top 10 stories of the previous day")}
+    ${ck("report","Daily report after midnight: top 10 stories of the previous day and what is rising")}
+    ${ck("weekly","Weekly report on Monday after midnight: top 10 stories, trends and numbers of the previous week")}
     <div class="row"><label for="aLang">Message language</label><select id="aLang" data-af="lang"><option value="pl">Polski</option><option value="en">English</option></select><span class="meta">labels and buttons; summaries stay in the language of the source</span></div>
     ${isAdmin?`<div class="row"><input data-af="base_url" value="${esc(s.base_url||"")}" placeholder="Dashboard address, e.g. http://pi.tail1234.ts.net:8080" aria-label="Dashboard address"></div>
     <div class="meta">For the "Open dashboard" button under each message; shared by all users (admins only). Empty: no button.</div>`:""}
@@ -1079,8 +1102,47 @@ function renderEntPanel(){
     <span class="meta">${first?"first seen "+ago(first)+" · last "+ago(last):""}</span><button class="rd" data-e="${esc(k)}">Clear filter</button></div>
     <div class="tl" title="Stories per day, last ${days} days">${bins.map((b,n)=>`<i style="height:${b?Math.max(8,Math.round(b/mx*100)):0}%" title="${b} on ${new Date((now-(days-1-n)*86400)*1000).toLocaleDateString()}"></i>`).join("")}</div>
     <div class="tlx"><span>${days} days ago</span><span>today</span></div>`}
+// ---- Trends tab
+const KIND={actor:"actor",malware:"malware",vendor:"vendor",technique:"ATT&CK",cve:"CVE",tag:"tag",watch:"watchlist"};
+function demoTrends(){const T=DEMOSTATE.trends,cut=r=>Object.assign({},r,{series:r.series.slice(-tvDays)});
+  return Object.assign({},T,{series_days:tvDays,rising:T.rising.map(cut),new:T.new.map(cut),loudest:T.loudest.map(cut),watch:(T.watch[String(me)]||[]).map(cut)})}
+async function loadTrends(){
+  if(DEMO&&DEMOSTATE){TRENDS=demoTrends();render();return}
+  try{TRENDS=await getJSON("api/trends?days="+tvDays);tvErr=""}catch(e){tvErr=e.message}
+  if(view==="trends")render()}
+function spark(s){if(!s||!s.length)return "";const n=s.length,mx=Math.max(1,...s),w=120/n;
+  return `<svg class="spark" viewBox="0 0 120 24" preserveAspectRatio="none" aria-hidden="true">${s.map((v,i)=>v?`<rect class="${i>=n-7?"c":""}" x="${(i*w).toFixed(2)}" y="${(24-Math.max(2,v/mx*24)).toFixed(2)}" width="${Math.max(.6,w-(n>60?0:1)).toFixed(2)}" height="${Math.max(2,v/mx*24).toFixed(2)}"/>`:"").join("")}</svg>`}
+function trow(r,mode){const d=r.cur-r.prev;
+  const num=mode==="loud"?`<b>${r.articles}</b> articles`:mode==="new"?`<b>${r.cur}</b> stor${r.cur===1?"y":"ies"}`:
+    `<b>${r.cur}</b> <span class="${d>0?"up":"dn"}">${d>0?"+":""}${d}</span>`;
+  const tip=`${r.cur} stor${r.cur===1?"y":"ies"} in the last 7 days, ${r.prev} in the 7 days before; this week ${r.articles} articles from ${r.sources} source${r.sources===1?"":"s"}`;
+  return `<div class="trow" title="${esc(tip)}"><button class="tn" data-tk="${esc(r.kind)}" data-tn="${esc(r.name)}" data-tl="${esc(r.label)}">${esc(r.label)}</button>
+    <span class="tk ${esc(r.kind)}">${KIND[r.kind]||esc(r.kind)}</span><span class="tv">${num}</span>${spark(r.series)}</div>`}
+function tbox(title,sub,rows,mode,empty){return `<div class="box"><b>${title}</b> <span class="meta">${sub}</span>
+  ${rows.length?rows.map(r=>trow(r,mode)).join(""):`<div class="meta" style="padding:8px 0">${empty}</div>`}</div>`}
+function renderTrends(){
+  $("tvDays").value=String(tvDays);
+  if(!TRENDS){$("tvInfo").textContent="";$("tvBody").innerHTML=`<div class="empty">${tvErr?"Could not load trends: "+esc(tvErr):"Loading…"}</div>`;return}
+  const T=TRENDS,day=s=>new Date(s+"T00:00:00"),fd=d=>d.toLocaleDateString(undefined,{day:"numeric",month:"short"});
+  const last=day(T.end);last.setDate(last.getDate()-1);
+  $("tvInfo").textContent=`Last 7 days (${fd(day(T.cur))} – ${fd(last)}) vs the 7 days before · stories per day, darker bars = this week`;
+  const warm=T.history_days<21?`<div class="note">Trends are still warming up: ${T.history_days} day${T.history_days===1?"":"s"} of history so far. They get more reliable after a few weeks.</div>`:"";
+  $("tvBody").innerHTML=warm+`<div class="tgrid">`+
+    tbox("📈 Rising","at least 3 stories, more than the week before",T.rising,"rise","Nothing is clearly rising this week.")+
+    tbox("🆕 New","actors, malware and vendors not seen in the 30 days before",T.new,"new","No new names this week.")+
+    tbox("📣 Loudest","most articles this week",T.loudest,"loud","No news this week.")+
+    (WATCH.length?tbox("👁 Your watchlist","this week vs the week before",T.watch,"rise","")
+      :`<div class="box"><b>👁 Your watchlist</b><div class="meta" style="padding:8px 0">Add keywords in Config → Watchlist to see them here.</div></div>`)+`</div>`}
+$("tvDays").onchange=e=>{tvDays=Number(e.target.value);lsSet("cnd:tvdays",String(tvDays));loadTrends()};
+$("tvBody").onclick=e=>{const b=e.target.closest("[data-tk]");if(!b)return;
+  const k=b.dataset.tk,n=b.dataset.tn,l=b.dataset.tl;
+  active.clear();ents.clear();q="";onlyImp=false;onlyWatch=false;topDay=false;
+  if(k==="cve"||k==="watch")q=(k==="cve"?n:l).toLowerCase();
+  else if(k==="tag")active.add(l);
+  else ents.add(k+":"+(k==="technique"?n:l));
+  $("q").value=q;location.hash="all"};
 function render(){
-  const cfg=view==="config";
+  const cfg=view==="config",tv=view==="trends",side=cfg||tv;
   const nRead=G.filter(isRead).length,nImp=G.filter(isImp).length,nW=G.filter(g=>g.hits.length).length;
   const n={all:G.length,read:nRead,unread:G.length-nRead};
   const now=Date.now()/1000;
@@ -1091,21 +1153,22 @@ function render(){
     (!q||g.m.some(i=>(i.title+" "+i.source+" "+i.summary+" "+i.cves.join(" ")+" "+i._names).toLowerCase().includes(q))));
   if(topDay)f=f.filter(g=>g.ts>=now-86400).sort((a,b)=>b.score-a.score||b.ts-a.ts).slice(0,TOP_N);
   else if(sortBy==="score")f=f.slice().sort((a,b)=>b.score-a.score||b.ts-a.ts);
-  shown=cfg?[]:f;
-  const bulkN=cfg?0:view==="read"?f.length:f.filter(g=>!isRead(g)).length;
+  shown=side?[]:f;
+  const bulkN=side?0:view==="read"?f.length:f.filter(g=>!isRead(g)).length;
   const failed=CFG.sources.filter(s=>s.enabled&&s.status&&!s.status.ok).length;
   $("updated").textContent=fmtFull(dataTs);
   const multi=DEMO&&USERS.length>1,sel=$("userSel");
   $("who").hidden=$("logout").hidden=DEMO||!ME;if(ME&&!DEMO)$("who").textContent="👤 "+ME.name+(isAdmin?" (admin)":"");
   sel.hidden=!multi;
   if(multi&&document.activeElement!==sel)sel.innerHTML=USERS.map(u=>`<option value="${u.id}" ${u.id===me?"selected":""}>👤 ${esc(u.name)}</option>`).join("");
-  const bar=(synced||DEMO)&&DASHES.length>1&&!cfg;
+  const bar=(synced||DEMO)&&DASHES.length>1&&!side;
   $("dashbar").hidden=!bar;
   if(bar)$("dashbar").innerHTML=DASHES.map(d=>`<button class="dash ${d.id===dash?"on":""}" data-d="${d.id}" aria-pressed="${d.id===dash}">${d.watch?"👁 ":""}${esc(d.name)}<span class="cnt">${d.id===dash?n.unread:DEMO?demoUnread(d):(d.unread||0)}</span></button>`).join("");
-  $("tabs").innerHTML=Object.keys(VIEWS).map(v=>`<button class="tab ${v===view?"on":""}" data-v="${v}">${VIEWS[v]}${v==="config"?(failed?" ⚠ "+failed:""):" ("+n[v]+")"}</button>`).join("")+
+  $("tabs").innerHTML=Object.keys(VIEWS).map(v=>`<button class="tab ${v===view?"on":""}" data-v="${v}">${VIEWS[v]}${v==="config"?(failed?" ⚠ "+failed:""):v==="trends"?"":" ("+n[v]+")"}</button>`).join("")+
     (bulkN?`<button class="rd" id="bulk">${view==="read"?"Mark all as unread":"Mark all as read"} (${bulkN})</button>`:"");
-  for(const id of ["qrow","chips","list","trend"])$(id).hidden=cfg;
-  $("cfg").hidden=!cfg;
+  for(const id of ["qrow","chips","list","trend"])$(id).hidden=side;
+  $("cfg").hidden=!cfg;$("tvw").hidden=!tv;
+  if(tv){$("entPanel").hidden=true;$("count").textContent="trends";renderTrends();return}
   if(cfg){$("entPanel").hidden=true;$("count").textContent=CFG.sources.length+" sources";renderConfig();return}
   $("sort").value=sortBy;$("sort").disabled=topDay;
   $("chips").innerHTML=`<button class="chip imp ${onlyImp?"on":""}" data-imp="1" aria-pressed="${onlyImp}">★ Important (${nImp})</button>`+
@@ -1215,6 +1278,7 @@ $("alertBox").onclick=async e=>{
     else if(a==="cancel"){LINK=null;stopLinkPoll()}
     else if(a==="test"){await api("api/alerts/test");msg="Test message sent - check Telegram."}
     else if(a==="report"){const r=await api("api/alerts/report");msg="Report for "+r.day+" sent."}
+    else if(a==="week"){const r=await api("api/alerts/report",{kind:"week"});msg="Weekly report for the week of "+r.week+" sent."}
     else if(a==="unlink"){if(!confirm("Disconnect Telegram? No more alerts or reports will be sent to this chat."))return;
       await api("api/alerts/unlink");msg="Telegram disconnected."}
     else return;
