@@ -163,7 +163,9 @@ def compute(con, end=None, series_days=30, watch_terms=None, top=TOP):
                                                      sources=0, seen=0))
     oldest = con.execute("SELECT MIN(day) FROM trend_daily").fetchone()[0]
     history = (end - date.fromisoformat(oldest)).days if oldest else 0
+    # "new" looks NEW_LOOKBACK days back from the start of the week: with less history it may list older names
     out = dict(end=end.isoformat(), cur=cur.isoformat(), prev=prev.isoformat(), history_days=history,
+               warm_days=WEEK + NEW_LOOKBACK,
                series_days=series_days, rising=rising, new=new, loudest=loudest, watch=watch)
     if series_days:
         for lst in (rising, new, loudest, watch):

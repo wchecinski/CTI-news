@@ -466,9 +466,9 @@ def api_alerts_report(p, uid):
 
 
 def recount_trends():
-    """In the background: new watchlist terms are counted over the news still in the database."""
-    if not TREND_LOCK.acquire(blocking=False):
-        return
+    """In the background: new watchlist terms are counted over the news still in the database.
+    Waits for a recount that is already running: it may have read the terms before the latest save."""
+    TREND_LOCK.acquire()
     try:
         con = db()
         try:

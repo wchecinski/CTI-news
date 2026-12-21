@@ -124,7 +124,7 @@ def test_a_first_time_name_is_new_not_rising(con):
 def test_rebuild_after_update_and_empty_database(con):
     assert trends.rebuild(con, NOW) == 0
     t = trends.compute(con, TODAY + timedelta(days=1))
-    assert t["rising"] == [] and t["history_days"] == 0
+    assert t["rising"] == [] and t["history_days"] == 0 and t["warm_days"] == trends.WEEK + trends.NEW_LOOKBACK
 
 
 # ---------- reports ----------

@@ -360,6 +360,7 @@ def run_update(only=None):
     try:
         trends.rebuild(con, now)
     except Exception as e:  # trends must never stop the page or the alerts
+        con.rollback()  # keep the previous counts instead of half-deleted ones
         log(con, "trends", "error", f"{type(e).__name__}: {e}")
     con.commit()
     render(con, kev)
@@ -1108,7 +1109,9 @@ function demoTrends(){const T=DEMOSTATE.trends,cut=r=>Object.assign({},r,{series
   return Object.assign({},T,{series_days:tvDays,rising:T.rising.map(cut),new:T.new.map(cut),loudest:T.loudest.map(cut),watch:(T.watch[String(me)]||[]).map(cut)})}
 async function loadTrends(){
   if(DEMO&&DEMOSTATE){TRENDS=demoTrends();render();return}
-  try{TRENDS=await getJSON("api/trends?days="+tvDays);tvErr=""}catch(e){tvErr=e.message}
+  const days=tvDays;
+  try{const t=await getJSON("api/trends?days="+days);if(days!==tvDays)return;TRENDS=t;tvErr=""}  // a newer range was picked meanwhile
+  catch(e){if(days!==tvDays)return;tvErr=e.message}
   if(view==="trends")render()}
 function spark(s){if(!s||!s.length)return "";const n=s.length,mx=Math.max(1,...s),w=120/n;
   return `<svg class="spark" viewBox="0 0 120 24" preserveAspectRatio="none" aria-hidden="true">${s.map((v,i)=>v?`<rect class="${i>=n-7?"c":""}" x="${(i*w).toFixed(2)}" y="${(24-Math.max(2,v/mx*24)).toFixed(2)}" width="${Math.max(.6,w-(n>60?0:1)).toFixed(2)}" height="${Math.max(2,v/mx*24).toFixed(2)}"/>`:"").join("")}</svg>`}
@@ -1126,7 +1129,7 @@ function renderTrends(){
   const T=TRENDS,day=s=>new Date(s+"T00:00:00"),fd=d=>d.toLocaleDateString(undefined,{day:"numeric",month:"short"});
   const last=day(T.end);last.setDate(last.getDate()-1);
   $("tvInfo").textContent=`Last 7 days (${fd(day(T.cur))} – ${fd(last)}) vs the 7 days before · stories per day, darker bars = this week`;
-  const warm=T.history_days<21?`<div class="note">Trends are still warming up: ${T.history_days} day${T.history_days===1?"":"s"} of history so far. They get more reliable after a few weeks.</div>`:"";
+  const warm=T.history_days<(T.warm_days||37)?`<div class="note">Trends are still warming up: ${T.history_days} day${T.history_days===1?"":"s"} of history so far. Until there are ${T.warm_days||37}, "New" may list names that were in the news before.</div>`:"";
   $("tvBody").innerHTML=warm+`<div class="tgrid">`+
     tbox("📈 Rising","at least 3 stories, more than the week before",T.rising,"rise","Nothing is clearly rising this week.")+
     tbox("🆕 New","actors, malware and vendors not seen in the 30 days before",T.new,"new","No new names this week.")+
@@ -1142,11 +1145,12 @@ $("tvBody").onclick=e=>{const b=e.target.closest("[data-tk]");if(!b)return;
   else ents.add(k+":"+(k==="technique"?n:l));
   $("q").value=q;location.hash="all"};
 function render(){
-  const cfg=view==="config",tv=view==="trends",side=cfg||tv;
+  // trends need the server (or the demo data): a static page has no Trends tab
+  const hasTrends=DEMO||synced,cfg=view==="config",tv=view==="trends"&&hasTrends,side=cfg||tv;
   const nRead=G.filter(isRead).length,nImp=G.filter(isImp).length,nW=G.filter(g=>g.hits.length).length;
   const n={all:G.length,read:nRead,unread:G.length-nRead};
   const now=Date.now()/1000;
-  let f=G.filter(g=>(view==="all"||(view==="read")===isRead(g))&&
+  let f=G.filter(g=>(view==="all"||view==="trends"||(view==="read")===isRead(g))&&
     (!onlyImp||isImp(g))&&(!onlyWatch||g.hits.length)&&
     (!active.size||[...active].every(t=>g.m.some(i=>i.tags.includes(t))))&&
     (!ents.size||[...ents].every(k=>g.ek.includes(k)))&&
@@ -1164,7 +1168,7 @@ function render(){
   const bar=(synced||DEMO)&&DASHES.length>1&&!side;
   $("dashbar").hidden=!bar;
   if(bar)$("dashbar").innerHTML=DASHES.map(d=>`<button class="dash ${d.id===dash?"on":""}" data-d="${d.id}" aria-pressed="${d.id===dash}">${d.watch?"👁 ":""}${esc(d.name)}<span class="cnt">${d.id===dash?n.unread:DEMO?demoUnread(d):(d.unread||0)}</span></button>`).join("");
-  $("tabs").innerHTML=Object.keys(VIEWS).map(v=>`<button class="tab ${v===view?"on":""}" data-v="${v}">${VIEWS[v]}${v==="config"?(failed?" ⚠ "+failed:""):v==="trends"?"":" ("+n[v]+")"}</button>`).join("")+
+  $("tabs").innerHTML=Object.keys(VIEWS).filter(v=>v!=="trends"||hasTrends).map(v=>`<button class="tab ${v===view?"on":""}" data-v="${v}">${VIEWS[v]}${v==="config"?(failed?" ⚠ "+failed:""):v==="trends"?"":" ("+n[v]+")"}</button>`).join("")+
     (bulkN?`<button class="rd" id="bulk">${view==="read"?"Mark all as unread":"Mark all as read"} (${bulkN})</button>`:"");
   for(const id of ["qrow","chips","list","trend"])$(id).hidden=side;
   $("cfg").hidden=!cfg;$("tvw").hidden=!tv;
