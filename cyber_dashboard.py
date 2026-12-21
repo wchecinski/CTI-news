@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import alerts
+import auth
 import intel
 import profiles
 
@@ -197,6 +198,7 @@ def init_db(path=DB):
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, source TEXT, level TEXT, message TEXT)""")
     con.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
     profiles.ensure_schema(con)  # users, dashboards, per-user flags (+ migration of older databases)
+    auth.ensure_schema(con)      # passwords, roles, sessions
     intel.ensure_schema(con)     # CVE score cache, story clusters
     alerts.ensure_schema(con)    # Telegram chats, alert rules, what was sent
     return con
@@ -343,6 +345,7 @@ def run_update(only=None):
     con.execute("DELETE FROM user_important WHERE url NOT IN (SELECT url FROM items)")
     con.execute("DELETE FROM fetch_log WHERE ts < ?", (now - 14 * 86400,))
     alerts.cleanup(con, now)
+    auth.cleanup(con, now)
     names = [s["name"] for s in sources]
     con.execute(f"DELETE FROM source_status WHERE name NOT IN ({','.join('?' * len(names))})", names)
     kev = load_kev()
@@ -729,11 +732,14 @@ mark{background:color-mix(in srgb,var(--watch) 35%,transparent);color:inherit;bo
 textarea{width:100%;padding:8px 12px;border:1px solid var(--bd);border-radius:8px;background:var(--card);color:var(--fg);font:inherit;resize:vertical}
 input.num,.row>input.num{width:80px;flex:none;min-width:0;padding:4px 8px}.ind{margin-left:22px}
 .aform{border-top:1px solid var(--bd);margin-top:10px;padding-top:4px}.aform.off .ind{opacity:.55}
+.sess{display:flex;align-items:center;gap:6px;padding:5px 0;border-bottom:1px solid var(--bd);font-size:.85rem}.sess .nm{flex:1}
+.urow input.pwin{width:auto;flex:1;min-width:120px;padding:4px 8px}
 code{font-family:ui-monospace,monospace;font-size:.85em;background:var(--bg);border:1px solid var(--bd);border-radius:4px;padding:0 4px}
 </style></head><body><main>
 <h1>Cyber News Dashboard</h1>
 <div class="top"><div class="sub">Updated <span id="updated"></span> · <span id="count"></span></div>
 <div class="tools"><select id="userSel" class="usersel" title="Switch user" aria-label="Switch user" hidden></select>
+<span class="sub" id="who" hidden></span><button class="rd" id="logout" hidden>Log out</button>
 <label class="auto" title="Server mode: loads new items as soon as an update finishes. Static mode: reloads the page every 10 minutes."><input type="checkbox" id="auto"> Auto-refresh</label></div></div>
 __BANNER__
 <div class="dashbar" id="dashbar" hidden></div>
@@ -747,13 +753,23 @@ __BANNER__
 <section id="cfg" hidden>
 <div class="cfgbar"><span id="cfgInfo"></span><button class="rd" id="upd" hidden>Update now</button></div>
 <div class="note" id="cfgMsg" hidden></div>
+<div class="box" id="meBox" hidden><b>Account</b> <span class="meta" id="meInfo"></span>
+<form id="pwForm" autocomplete="on"><input type="text" id="fPwUser" autocomplete="username" hidden>
+<div class="row"><input id="fPwCur" type="password" autocomplete="current-password" placeholder="Current password" aria-label="Current password" maxlength="256">
+<input id="fPwNew" type="password" autocomplete="new-password" placeholder="New password (min 10 characters)" aria-label="New password" maxlength="256">
+<input id="fPwRep" type="password" autocomplete="new-password" placeholder="Repeat the new password" aria-label="Repeat the new password" maxlength="256"></div>
+<div class="row"><button class="rd pri" id="fPwSave">Change password</button><span class="meta">Your other sessions are logged out.</span></div></form>
+<div class="meta" style="margin-top:10px">Sessions (a login lasts 30 days after the last use):</div><div id="sessList"></div>
+<div class="row"><button class="rd" id="fLogoutOthers">Log out all other sessions</button></div></div>
 <div class="box" id="schedBox" hidden><b>Refresh schedule</b>
 <div class="row"><label for="fEvery">Fetch all sources every</label><select id="fEvery"></select><span class="meta" id="nextRun"></span></div>
 <div class="meta">Applies to all sources. A change takes effect immediately; if the new interval has already passed since the last run, an update starts within seconds.</div>
 </div>
-<div class="box" id="accBox" hidden><b>Users</b> <span class="meta">Profiles without passwords: each has their own dashboards and read / Important flags. Anyone who can open this page can switch to any of them.</span>
+<div class="box" id="accBox" hidden><b>Users</b> <span class="meta">Each account has its own dashboards, watchlist, alerts and read / Important flags. Admins also manage sources, the schedule and users.</span>
 <div id="userList"></div>
-<div class="row"><input id="fUser" placeholder="New user name" maxlength="40" aria-label="New user name"><button class="rd" id="fUserAdd">Add user</button></div></div>
+<div class="row"><input id="fUser" placeholder="New user name" maxlength="40" aria-label="New user name" autocomplete="off">
+<input id="fUserPw" type="password" placeholder="Initial password (min 10)" maxlength="256" aria-label="Initial password" autocomplete="new-password">
+<select id="fUserRole" aria-label="Role"><option value="user">User</option><option value="admin">Admin</option></select><button class="rd" id="fUserAdd">Add user</button></div></div>
 <div class="box" id="watchBox" hidden><b>Watchlist of <span id="watchOwner"></span></b>
 <div class="meta">Comma separated keywords, names, CVE ids or tags, e.g. <i>Lazarus, Scattered Spider, php2shell, KEV</i>. Matching news are highlighted in every dashboard and, with Telegram alerts on, sent to your chat. Whole words, case-insensitive.</div>
 <div class="row"><textarea id="fWatch" rows="3" aria-label="Watchlist" placeholder="Lazarus, Scattered Spider, php2shell"></textarea></div>
@@ -772,7 +788,7 @@ __BANNER__
 <div class="row" id="xScrape" hidden><input id="fItem" placeholder="Item selector, e.g. article.post"><input id="fTitle" placeholder="Title selector (default: a)"><input id="fLink" placeholder="Link selector (default: a)"></div>
 </div>
 <h3>Sources</h3><div id="cfgTable"></div>
-<h3>Log <label><input type="checkbox" id="errOnly"> errors only</label></h3><div id="cfgLog"></div>
+<div id="logWrap"><h3>Log <label><input type="checkbox" id="errOnly"> errors only</label></h3><div id="cfgLog"></div></div>
 </section>
 </main>
 <script>
@@ -789,6 +805,7 @@ let USERS=[], me=null, DASHES=[], dash=null, drafts={};
 let WATCH=[], wrx=null, onlyWatch=false, topDay=false, ents=new Set(), G=[], GBY=new Map(), ENTLBL={}, watchDirty=false;
 let sortBy=lsRaw0("cnd:sort")==="score"?"score":"new";
 let ALERTS=null, aDraft=null, aDirty=false, LINK=null, linkT=null;
+let ME=null, isAdmin=DEMO, resetFor=null;
 const loadedAt=Date.now();
 function lsRaw0(k){try{return localStorage.getItem(k)}catch(e){return null}}
 const $=id=>document.getElementById(id);
@@ -835,8 +852,12 @@ if(DEMO&&DEMOSTATE&&DEMOSTATE.built){const d=Math.max(0,Math.round(Date.now()/10
     for(const s of CFG.sources)if(s.status)for(const k of ["last_attempt","last_success"])if(s.status[k])s.status[k]+=d}}
 setData(DATA,TAGS);
 if(DEMO&&DEMOSTATE){USERS=DEMOSTATE.users;me=USERS[0].id;DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];applyDemo();demoAlerts()}
+function demoMe(){const u=USERS.find(x=>x.id===me)||{},now=Math.round(Date.now()/1000);
+  ME={id:me,name:u.name,role:"admin",sessions:[{id:"a",created:now-9*86400,last_seen:now,ip:"100.101.102.103",agent:"Firefox on Linux",current:true},
+    {id:"b",created:now-20*86400,last_seen:now-2*86400,ip:"100.101.102.104",agent:"Telegram / Android",current:false}]}}
+if(DEMO&&DEMOSTATE)demoMe();
 function demoAlerts(){ALERTS={configured:true,bot:"demo_cti_bot",bot_error:null,base_url:"",sent_today:3,
-  chat:{title:(USERS.find(u=>u.id===me)||{}).name||"demo",linked:Math.round(Date.now()/1000)-3*86400,error:null},
+  chat:{title:(USERS.find(u=>u.id===me)||{}).name||"demo",linked:Math.round(Date.now()/1000)-3*86400,error:null,id:123456789,allowed:true},allowlist:false,
   settings:{enabled:true,on_watch:true,on_kev:true,on_score:true,min_score:70,daily_cap:30,report:true,lang:"pl"}};aDraft=null;aDirty=false}
 read=new Set([...read].filter(u=>known.has(u)));
 important=new Set([...important].filter(u=>known.has(u)));
@@ -847,11 +868,13 @@ const fmtFull=ts=>new Date(ts*1000).toLocaleString([],{day:"numeric",month:"shor
 const inMin=ts=>Math.max(1,Math.round((ts-Date.now()/1000)/60))+" min";
 const EMPTY={all:"No items match.",unread:"All caught up.",read:"Nothing marked as read yet."};
 // ---- server sync (only when served by server.py)
-const hdrs=()=>me?{"X-User":String(me)}:{};
-async function getJSON(path){const r=await fetch(path,{cache:"no-store",headers:hdrs()});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
+// the session cookie says who is logged in; without it the server answers 401 and the page goes to the login form
+const toLogin=r=>{if(r.status===401&&!DEMO){location.replace("login");throw new Error("not logged in")}};
+async function getJSON(path){const r=await fetch(path,{cache:"no-store"});toLogin(r);if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
 async function api(path,body){
   if(DEMO)throw new Error("demo preview, no server attached - nothing was changed");
-  const r=await fetch(path,{method:"POST",headers:Object.assign({"Content-Type":"application/json"},hdrs()),body:JSON.stringify(body||{})});
+  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
+  toLogin(r);
   let d={};try{d=await r.json()}catch(e){}
   if(!r.ok)throw new Error(d.error||"HTTP "+r.status);
   return d}
@@ -859,12 +882,13 @@ function syncDrafts(){
   const ids=new Set(DASHES.map(d=>String(d.id)));
   for(const k of Object.keys(drafts))if(k!=="new"&&!ids.has(k))delete drafts[k];
   for(const d of DASHES){const k=String(d.id);if(!drafts[k]||!drafts[k].dirty)drafts[k]={name:d.name,all:d.all,watch:!!d.watch,sources:[...d.sources],dirty:false,open:drafts[k]&&drafts[k].open,filter:drafts[k]&&drafts[k].filter}}}
+async function loadMe(){
+  const m=await getJSON("api/me");if(!m||typeof m.id!=="number")throw new Error("bad answer");
+  ME=m;me=m.id;isAdmin=m.role==="admin";return m}
 async function loadRemote(){
-  let u;
-  try{u=await getJSON("api/users")}catch(e){return}
-  if(!Array.isArray(u.users)||!u.users.length)return;
-  USERS=u.users;
-  if(!USERS.some(x=>x.id===me)){const s=Number(lsRaw(UKEY));me=USERS.some(x=>x.id===s)?s:USERS[0].id;lsSet(UKEY,String(me))}
+  try{await loadMe()}catch(e){return}
+  if(isAdmin){try{const u=await getJSON("api/users");if(Array.isArray(u.users))USERS=u.users}catch(e){}}
+  else USERS=[{id:ME.id,name:ME.name,role:ME.role}];
   try{
     const [a,b,c,w]=await Promise.all([getJSON("api/read"),getJSON("api/important"),getJSON("api/dashboards"),getJSON("api/watch")]);
     if(!Array.isArray(a.read)||!Array.isArray(b.important)||!Array.isArray(c.dashboards)||!Array.isArray(w.terms))return;
@@ -904,10 +928,10 @@ async function selectDash(id){
   if(DEMO){applyDemo();render();return}
   await loadItems()}
 async function switchUser(id){
+  if(!DEMO)return;  // with a server the account comes from the login
   me=id;lsSet(UKEY,String(id));dash=null;active.clear();ents.clear();onlyImp=false;onlyWatch=false;drafts={};watchDirty=false;
   ALERTS=null;aDraft=null;aDirty=false;LINK=null;stopLinkPoll();
-  if(DEMO){DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];syncDrafts();applyDemo();demoAlerts();render();return}
-  await loadRemote()}
+  DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];syncDrafts();applyDemo();demoAlerts();demoMe();render()}
 // ---- auto-refresh
 async function tick(){
   if(document.hidden||DEMO)return;
@@ -921,7 +945,7 @@ function setAuto(on){
 function fromHash(){const h=location.hash.slice(1);view=VIEWS[h]?h:"all"}
 // ---- Config tab
 function renderSched(){
-  $("schedBox").hidden=!editable;if(!editable)return;
+  $("schedBox").hidden=!editable||!isAdmin;if(!editable||!isAdmin)return;
   const cur=Number(CFG.refresh_minutes)||0,sel=$("fEvery");
   const opts=EVERY.slice();if(!opts.some(o=>o[0]===cur))opts.push([cur,cur+" minutes"]);
   if(document.activeElement!==sel){sel.innerHTML=opts.map(o=>`<option value="${o[0]}">${o[1]}</option>`).join("");sel.value=String(cur)}
@@ -943,7 +967,7 @@ function dcard(id,d,names){
     ${id==="new"?`<button class="rd" data-da="cancel">Cancel</button>`:`<button class="rd" data-da="delete">Delete</button>`}</div></div>`}
 function renderAccounts(force){
   const on=editable&&(synced||DEMO)&&USERS.length>0;
-  $("accBox").hidden=!on;$("dashBox").hidden=!on;$("watchBox").hidden=!on;if(!on)return;
+  $("accBox").hidden=!on||!isAdmin;$("dashBox").hidden=!on;$("watchBox").hidden=!on;if(!on)return;
   const mineW=USERS.find(u=>u.id===me);$("watchOwner").textContent=mineW?mineW.name:"";
   const ta=$("fWatch");if(document.activeElement!==ta&&!watchDirty)ta.value=WATCH.join(", ");
   $("watchInfo").textContent=WATCH.length?WATCH.length+" term"+(WATCH.length>1?"s":"")+" · "+G.filter(g=>g.hits.length).length+" matching stories in this dashboard":"Empty";
@@ -951,8 +975,9 @@ function renderAccounts(force){
   // never rebuild while somebody is typing in a text field of these boxes (checkboxes and buttons are fine)
   const ae=document.activeElement;
   if(!force&&ae&&ae.matches("#accBox input:not([type=checkbox]),#dashBox input:not([type=checkbox])"))return;
-  $("userList").innerHTML=USERS.map(u=>`<div class="urow"><span class="nm">${esc(u.name)}${u.id===me?` <span class="tag">you</span>`:""}</span>
-    <button class="rd" data-ua="rename" data-id="${u.id}">Rename</button>${USERS.length>1?`<button class="rd" data-ua="delete" data-id="${u.id}">Delete</button>`:""}</div>`).join("");
+  $("userList").innerHTML=USERS.map(u=>`<div class="urow"><span class="nm">${esc(u.name)}${u.id===me?` <span class="tag">you</span>`:""}${u.role==="admin"?` <span class="tag">admin</span>`:""}${u.has_password===false?` <span class="tag kev" title="Cannot log in until a password is set">no password</span>`:""}</span>
+    ${resetFor===u.id?`<input type="password" class="pwin" id="fReset" placeholder="New password (min 10)" maxlength="256" autocomplete="new-password" aria-label="New password for ${esc(u.name)}"><button class="rd pri" data-ua="resetsave" data-id="${u.id}">Save</button><button class="rd" data-ua="resetcancel">Cancel</button>`:
+    `<button class="rd" data-ua="rename" data-id="${u.id}">Rename</button><button class="rd" data-ua="reset" data-id="${u.id}">Set password</button>${u.id!==me?`<button class="rd" data-ua="role" data-id="${u.id}" data-r="${u.role==="admin"?"user":"admin"}">${u.role==="admin"?"Make user":"Make admin"}</button><button class="rd" data-ua="delete" data-id="${u.id}">Delete</button>`:""}`}</div>`).join("");
   const mine=USERS.find(u=>u.id===me);$("dashOwner").textContent=mine?mine.name:"";
   const names=CFG.sources.map(s=>s.name);
   $("dashEditor").innerHTML=Object.keys(drafts).map(id=>dcard(id,drafts[id],names)).join("");
@@ -968,7 +993,9 @@ function renderAlerts(force){
   const s=aDraft||(aDraft=Object.assign({base_url:A.base_url||""},A.settings)),chat=A.chat;
   const ck=(f,label,cls)=>`<label class="chk ${cls||""}"><input type="checkbox" data-af="${f}" ${s[f]?"checked":""}> ${label}</label>`;
   let h=A.bot_error?`<div class="err">Telegram: ${esc(A.bot_error)}</div>`:"";
-  if(chat)h+=`<div class="row"><span>Connected to <b>${esc(chat.title)}</b>${chat.linked?" since "+fmtFull(chat.linked):""}${A.bot?` · bot @${esc(A.bot)}`:""}</span></div>`+
+  if(chat)h+=`<div class="row"><span>Connected to <b>${esc(chat.title)}</b>${chat.linked?" since "+fmtFull(chat.linked):""}${A.bot?` · bot @${esc(A.bot)}`:""} · chat ID <code>${esc(chat.id)}</code></span></div>`+
+    (chat.allowed===false?`<div class="err">This chat is not in TELEGRAM_ALLOWED_CHATS: no alerts or reports are sent to it.</div>`:"")+
+    (!A.allowlist?`<div class="meta">Tip: lock the bot to your chat by adding <code>TELEGRAM_ALLOWED_CHATS=${esc(chat.id)}</code> to the server's environment file (see README).</div>`:"")+
     (chat.error?`<div class="err">Last error: ${esc(chat.error)}</div>`:"")+
     `<div class="row"><button class="rd" data-al="test">Send a test message</button><button class="rd" data-al="report">Send yesterday's report</button><button class="rd" data-al="unlink">Disconnect</button></div>`;
   else if(LINK)h+=`<div class="row"><span>Open <a href="${esc(LINK.url)}" target="_blank" rel="noopener noreferrer">${esc(LINK.url)}</a> on your phone or computer and press <b>Start</b>.</span></div>
@@ -982,20 +1009,29 @@ function renderAlerts(force){
     <div class="chk ind">At most <input type="number" class="num" data-af="daily_cap" min="1" max="200" value="${Number(s.daily_cap)}" aria-label="Daily limit"> alerts per day <span class="meta">(the rest stays in the dashboard and the report)</span></div>
     ${ck("report","Daily report after midnight: top 10 stories of the previous day")}
     <div class="row"><label for="aLang">Message language</label><select id="aLang" data-af="lang"><option value="pl">Polski</option><option value="en">English</option></select><span class="meta">labels and buttons; summaries stay in the language of the source</span></div>
-    <div class="row"><input data-af="base_url" value="${esc(s.base_url||"")}" placeholder="Dashboard address, e.g. http://pi.tail1234.ts.net:8080" aria-label="Dashboard address"></div>
-    <div class="meta">For the "Open dashboard" button under each message; shared by all users. Empty: no button.</div>
+    ${isAdmin?`<div class="row"><input data-af="base_url" value="${esc(s.base_url||"")}" placeholder="Dashboard address, e.g. http://pi.tail1234.ts.net:8080" aria-label="Dashboard address"></div>
+    <div class="meta">For the "Open dashboard" button under each message; shared by all users (admins only). Empty: no button.</div>`:""}
     <div class="row"><button class="rd pri" data-al="save">Save alert settings</button><span class="meta">${Number(A.sent_today)||0} alert${A.sent_today===1?"":"s"} sent today</span></div></div>`;
   body.innerHTML=h;$("aLang").value=s.lang==="en"?"en":"pl"}
+const agentName=a=>{a=a||"";const b=/Edg\//.test(a)?"Edge":/OPR\//.test(a)?"Opera":/Firefox\//.test(a)?"Firefox":/Chrome\//.test(a)?"Chrome":/Safari\//.test(a)?"Safari":a.split(/[ /]/)[0]||"Unknown";
+  const os=/Android/.test(a)?"Android":/iPhone|iPad/.test(a)?"iOS":/Windows/.test(a)?"Windows":/Mac OS/.test(a)?"macOS":/Linux/.test(a)?"Linux":"";
+  return /^[A-Z][a-z]+ on|\//.test(a)?b+(os?" on "+os:""):a}
+function renderMe(){
+  const on=editable&&!!ME;$("meBox").hidden=!on;if(!on)return;
+  $("meInfo").textContent=ME.name+" · "+(ME.role==="admin"?"admin":"user");$("fPwUser").value=ME.name;
+  $("sessList").innerHTML=(ME.sessions||[]).map(x=>`<div class="sess"><span class="nm">${esc(agentName(x.agent))} · ${esc(x.ip||"?")}</span>
+    <span class="meta">signed in ${ago(x.created)} · used ${ago(x.last_seen)}</span>${x.current?`<span class="tag">this device</span>`:`<button class="rd" data-sx="${esc(x.id)}">Log out</button>`}</div>`).join("")||`<div class="meta">No sessions.</div>`;
+  $("fLogoutOthers").hidden=!(ME.sessions||[]).some(x=>!x.current)}
 function renderConfig(){
   $("cfgInfo").textContent="Last update: "+(CFG.last_update?ago(CFG.last_update):"never")+(CFG.updating?" · updating...":"");
-  $("upd").hidden=!editable;$("upd").disabled=!!CFG.updating;$("addBox").hidden=!editable;
+  $("upd").hidden=!editable||!isAdmin;$("upd").disabled=!!CFG.updating;$("addBox").hidden=!editable||!isAdmin;$("logWrap").hidden=editable&&!isAdmin;
   const note=editable?msg:"Read-only view: status as of the last build. Users, dashboards, the watchlist, adding sources and the refresh schedule need the self-hosted server (see README).";
   $("cfgMsg").hidden=!note;$("cfgMsg").textContent=note;
-  renderSched();renderAccounts();renderAlerts();
+  renderMe();renderSched();renderAccounts();renderAlerts();
   $("cfgTable").innerHTML=CFG.sources.length?CFG.sources.map(s=>{
     const x=s.status,c=!s.enabled?"off":!x?"":x.ok?"ok":"bad",l=!s.enabled?"disabled":!x?"never fetched":x.ok?"OK":"FAILED",nm=esc(s.name);
     return `<div class="src ${c}"><div class="srch"><b>${nm}</b><span class="tag">${esc(s.type)}</span><span class="tag ${c==="bad"?"kev":""}">${l}</span>
-      ${editable?`<span class="acts"><button class="rd" data-a="refresh" data-n="${nm}">Refresh</button>
+      ${editable&&isAdmin?`<span class="acts"><button class="rd" data-a="refresh" data-n="${nm}">Refresh</button>
       <button class="rd" data-a="toggle" data-n="${nm}" data-e="${s.enabled?0:1}">${s.enabled?"Disable":"Enable"}</button>
       ${s.origin==="local"?`<button class="rd" data-a="remove" data-n="${nm}">Remove</button>`:""}</span>`:""}</div>
       <div class="meta">${esc(s.url)}</div>
@@ -1059,7 +1095,8 @@ function render(){
   const bulkN=cfg?0:view==="read"?f.length:f.filter(g=>!isRead(g)).length;
   const failed=CFG.sources.filter(s=>s.enabled&&s.status&&!s.status.ok).length;
   $("updated").textContent=fmtFull(dataTs);
-  const multi=(synced||DEMO)&&USERS.length>1,sel=$("userSel");
+  const multi=DEMO&&USERS.length>1,sel=$("userSel");
+  $("who").hidden=$("logout").hidden=DEMO||!ME;if(ME&&!DEMO)$("who").textContent="👤 "+ME.name+(isAdmin?" (admin)":"");
   sel.hidden=!multi;
   if(multi&&document.activeElement!==sel)sel.innerHTML=USERS.map(u=>`<option value="${u.id}" ${u.id===me?"selected":""}>👤 ${esc(u.name)}</option>`).join("");
   const bar=(synced||DEMO)&&DASHES.length>1&&!cfg;
@@ -1124,13 +1161,21 @@ $("fEvery").onchange=async e=>{
 $("accBox").onclick=async e=>{
   const b=e.target.closest("button");if(!b)return;
   try{
-    if(b.id==="fUserAdd"){const name=$("fUser").value.trim();const d=await api("api/users",{name});$("fUser").value="";
-      msg=`Added user "${name}". Pick them from the 👤 menu at the top.`;await loadRemote()}
+    if(b.id==="fUserAdd"){const name=$("fUser").value.trim();
+      await api("api/users",{name,password:$("fUserPw").value,role:$("fUserRole").value});$("fUser").value="";$("fUserPw").value="";
+      msg=`Added user "${name}". Give them the initial password; they can change it in Config → Account.`;await loadRemote()}
+    else if(b.dataset.ua==="reset"){resetFor=Number(b.dataset.id);renderAccounts(true);$("fReset").focus();return}
+    else if(b.dataset.ua==="resetcancel"){resetFor=null;renderAccounts(true);return}
+    else if(b.dataset.ua==="resetsave"){const id=Number(b.dataset.id);await api("api/users/password",{id,password:$("fReset").value});
+      resetFor=null;msg="Password set. The user's sessions were logged out.";await loadRemote();renderAccounts(true)}
+    else if(b.dataset.ua==="role"){const id=Number(b.dataset.id),u=USERS.find(x=>x.id===id);
+      if(!confirm(`${b.dataset.r==="admin"?"Make":"Remove admin role:"} "${u?u.name:id}"${b.dataset.r==="admin"?" an admin? Admins manage sources, the schedule and all users.":"?"}`))return;
+      await api("api/users/role",{id,role:b.dataset.r});msg="Role changed; it applies at the user's next login.";await loadRemote();renderAccounts(true)}
     else if(b.dataset.ua==="rename"){const id=Number(b.dataset.id),cur=(USERS.find(u=>u.id===id)||{}).name||"";
       const name=prompt("New name",cur);if(name===null)return;await api("api/users/rename",{id,name});msg="User renamed.";await loadRemote()}
     else if(b.dataset.ua==="delete"){const id=Number(b.dataset.id),u=USERS.find(x=>x.id===id);
-      if(!confirm(`Delete user "${u?u.name:id}" with all their dashboards and flags?`))return;
-      await api("api/users/delete",{id});msg="User deleted.";if(id===me){me=null;dash=null;drafts={}}await loadRemote()}
+      if(!confirm(`Delete user "${u?u.name:id}" with all their dashboards, flags and alert settings? This cannot be undone.`))return;
+      await api("api/users/delete",{id});msg="User deleted.";await loadRemote()}
     else return;
   }catch(err){msg="Error: "+err.message;render()}};
 // watchlist
@@ -1145,6 +1190,19 @@ $("watchBox").onclick=async e=>{
     else if(b.id==="fWatchDash"){const r=await api("api/dashboards",{name:"Watched",all:true,watch:true,sources:[]});
       msg='Dashboard "Watched" created.';await refreshDashes();await selectDash(r.id);renderAccounts(true);render()}
   }catch(err){msg="Error: "+err.message;render()}};
+// account
+$("pwForm").onsubmit=async e=>{e.preventDefault();
+  try{if($("fPwNew").value!==$("fPwRep").value)throw new Error("the new passwords differ");
+    await api("api/account/password",{current:$("fPwCur").value,password:$("fPwNew").value});
+    ["fPwCur","fPwNew","fPwRep"].forEach(id=>$(id).value="");msg="Password changed. Your other sessions were logged out.";await loadMe()}
+  catch(err){msg="Error: "+err.message}render()};
+$("meBox").addEventListener("click",async e=>{const b=e.target.closest("button");if(!b||b.id==="fPwSave")return;
+  try{if(b.id==="fLogoutOthers"){if(!confirm("Log out all your other sessions (other browsers and devices)?"))return;
+      const r=await api("api/account/logout_others");msg=r.count+" other session"+(r.count===1?"":"s")+" logged out."}
+    else if(b.dataset.sx){await api("api/account/end_session",{id:b.dataset.sx});msg="Session logged out."}
+    else return;
+    await loadMe()}catch(err){msg="Error: "+err.message}render()});
+$("logout").onclick=async()=>{try{await api("api/logout")}catch(e){}location.replace("login")};
 // Telegram alerts
 $("alertBox").addEventListener("input",e=>{const f=e.target.dataset.af;if(!f||!aDraft)return;aDirty=true;
   aDraft[f]=e.target.type==="checkbox"?e.target.checked:e.target.type==="number"?Number(e.target.value):e.target.value;
@@ -1152,7 +1210,7 @@ $("alertBox").addEventListener("input",e=>{const f=e.target.dataset.af;if(!f||!a
 $("alertBox").onclick=async e=>{
   const b=e.target.closest("button[data-al]");if(!b)return;const a=b.dataset.al;
   try{
-    if(a==="save"){ALERTS=await api("api/alerts/settings",aDraft);aDirty=false;aDraft=null;msg="Alert settings saved. They apply to news from now on."}
+    if(a==="save"){const body=Object.assign({},aDraft);if(!isAdmin)delete body.base_url;ALERTS=await api("api/alerts/settings",body);aDirty=false;aDraft=null;msg="Alert settings saved. They apply to news from now on."}
     else if(a==="link"){const r=await api("api/alerts/link");LINK=Object.assign(r,{until:Date.now()+r.expires_in*1000});startLinkPoll();msg=""}
     else if(a==="cancel"){LINK=null;stopLinkPoll()}
     else if(a==="test"){await api("api/alerts/test");msg="Test message sent - check Telegram."}

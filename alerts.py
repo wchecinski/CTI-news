@@ -15,6 +15,13 @@
 * A daily report (top stories of the previous day) is sent after midnight, local time of the server,
   and on the /raport command.
 
+Who can use the bot: anybody on Telegram can write to it, so the server decides.
+* Chats that are not linked get no answer at all, except to a valid link code.
+* TELEGRAM_ALLOWED_CHATS (comma separated chat ids, set on the server) limits linking, alerts and
+  reports to those chats, so even someone with access to the dashboard cannot link their own chat.
+* At most START_LIMIT link attempts per chat and hour; rejected attempts are written to the log.
+* When a profile is linked to another chat or disconnected, the previous chat is told.
+
 Summaries are the RSS excerpts, cleaned up and cut to 1-2 sentences, in the language of the source.
 The message language setting only changes the labels and buttons.
 
@@ -23,6 +30,7 @@ so the database is never locked while waiting for the network.
 """
 import html
 import json
+import os
 import re
 import secrets
 import time
@@ -45,6 +53,9 @@ LANGS = ("pl", "en")
 DEFAULTS = dict(enabled=True, on_watch=True, on_kev=True, on_score=True, min_score=70, daily_cap=30,
                 report=True, lang="pl")
 FLAGS = ("enabled", "on_watch", "on_kev", "on_score", "report")
+START_LIMIT = 5               # /start attempts per chat ...
+START_WINDOW = 3600           # ... per hour
+_starts = {}                  # chat id -> times of recent /start attempts (memory of the server process)
 
 T = {
     "pl": dict(
@@ -61,7 +72,9 @@ T = {
         test="✅ Test: powiadomienia z Cyber News Dashboard działają.",
         linked="✅ Połączono z profilem <b>{name}</b>. Tutaj będą przychodzić alerty i raport dzienny.\n\n"
                "Komendy: /raport – raport za poprzedni dzień.",
-        bad_code="Ten kod jest nieprawidłowy albo wygasł. Wygeneruj nowy w dashboardzie: Config → Telegram alerts.",
+        relinked="⚠️ Profil <b>{name}</b> został połączony z innym czatem Telegram. Tutaj nie będą już przychodzić "
+                 "alerty. Jeśli to nie Ty, zmień hasło w dashboardzie i odłącz tamten czat.",
+        unlinked="Ten czat został odłączony od profilu <b>{name}</b>. Alerty i raporty nie będą już tu przychodzić.",
         not_linked="Ten czat nie jest połączony z dashboardem. Połącz go w dashboardzie: Config → Telegram alerts.",
         help="Bot Cyber News Dashboard.\n\n/raport – raport za poprzedni dzień\n\n"
              "Ustawienia alertów zmienisz w dashboardzie: Config → Telegram alerts."),
@@ -78,7 +91,9 @@ T = {
         test="✅ Test: Cyber News Dashboard notifications work.",
         linked="✅ Linked to the profile <b>{name}</b>. Alerts and the daily report will arrive here.\n\n"
                "Commands: /report – report for the previous day.",
-        bad_code="This code is invalid or expired. Create a new one in the dashboard: Config → Telegram alerts.",
+        relinked="⚠️ The profile <b>{name}</b> was linked to another Telegram chat. Alerts will no longer arrive "
+                 "here. If this was not you, change your dashboard password and disconnect that chat.",
+        unlinked="This chat was disconnected from the profile <b>{name}</b>. Alerts and reports will no longer arrive here.",
         not_linked="This chat is not linked to the dashboard. Link it in the dashboard: Config → Telegram alerts.",
         help="Cyber News Dashboard bot.\n\n/report – report for the previous day\n\n"
              "Alert settings are in the dashboard: Config → Telegram alerts."),
@@ -116,6 +131,7 @@ def cleanup(con, now=None):
 
 
 def delete_user(con, uid):
+    unlink(con, uid)
     for table in ("alert_settings", "telegram_chats", "telegram_codes", "alert_sent", "alert_messages"):
         con.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
 
@@ -190,6 +206,40 @@ def set_public_url(con, raw):
 
 # ---------- linking ----------
 
+def allowed_chats():
+    """Chat ids from TELEGRAM_ALLOWED_CHATS, or None when the variable is not set (every chat may link)."""
+    ids = set()
+    for part in re.split(r"[,;\s]+", os.environ.get("TELEGRAM_ALLOWED_CHATS", "")):
+        try:
+            ids.add(int(part))
+        except ValueError:
+            pass
+    return ids or None
+
+
+def chat_allowed(chat_id):
+    allowed = allowed_chats()
+    return allowed is None or chat_id in allowed
+
+
+def _log(con, level, message):
+    con.execute("INSERT INTO fetch_log(ts, source, level, message) VALUES (?,?,?,?)",
+                (int(time.time()), "telegram", level, message[:500]))
+
+
+def _user_name(con, uid):
+    row = con.execute("SELECT name FROM users WHERE id = ?", (uid,)).fetchone()
+    return row[0] if row else str(uid)
+
+
+def _notify(con, chat_id, uid, key):
+    """Tell a chat that it no longer belongs to the profile (best effort)."""
+    try:
+        tg.send_message(chat_id, T[get_settings(con, uid)["lang"]][key].format(name=_e(_user_name(con, uid))))
+    except tg.TelegramError:
+        pass
+
+
 def chat_of(con, uid):
     row = con.execute("SELECT chat_id, title, linked, error FROM telegram_chats WHERE user_id = ?", (uid,)).fetchone()
     return dict(zip(("chat_id", "title", "linked", "error"), row)) if row else None
@@ -211,12 +261,13 @@ def link(con, code, chat_id, title, kev, now=None):
     """Link the chat to the owner of a valid code; returns the user id or None."""
     now = now or int(time.time())
     code = str(code or "").strip().upper()
-    if len(code) != CODE_LEN or any(c not in CODE_ALPHABET for c in code):
+    if not chat_allowed(chat_id) or len(code) != CODE_LEN or any(c not in CODE_ALPHABET for c in code):
         return None
     row = con.execute("SELECT user_id FROM telegram_codes WHERE code = ? AND expires >= ?", (code, now)).fetchone()
     if not row:
         return None
     uid = row[0]
+    old = chat_of(con, uid)
     con.execute("DELETE FROM telegram_codes WHERE user_id = ?", (uid,))
     con.execute("INSERT OR REPLACE INTO telegram_chats(user_id, chat_id, title, linked, error) VALUES (?,?,?,?,NULL)",
                 (uid, chat_id, title[:100], now))
@@ -226,12 +277,23 @@ def link(con, code, chat_id, title, kev, now=None):
         con.execute("UPDATE alert_settings SET report_day = ? WHERE user_id = ?",
                     ((_day(now) - timedelta(days=1)).isoformat(), uid))
     baseline(con, uid, kev, now)
+    name = _user_name(con, uid)
+    if old and old["chat_id"] != chat_id:
+        _notify(con, old["chat_id"], uid, "relinked")
+        _log(con, "info", f"profile {name}: Telegram moved from chat {old['chat_id']} ({old['title']}) "
+                          f"to chat {chat_id} ({title[:100]})")
+    else:
+        _log(con, "info", f"profile {name}: linked to Telegram chat {chat_id} ({title[:100]})")
     return uid
 
 
 def unlink(con, uid):
+    old = chat_of(con, uid)
     con.execute("DELETE FROM telegram_chats WHERE user_id = ?", (uid,))
     con.execute("DELETE FROM telegram_codes WHERE user_id = ?", (uid,))
+    if old:
+        _notify(con, old["chat_id"], uid, "unlinked")
+        _log(con, "info", f"profile {_user_name(con, uid)}: Telegram chat {old['chat_id']} disconnected")
 
 
 def _set_chat_error(con, uid, error):
@@ -532,7 +594,7 @@ def process(con, kev, fetch_desc=None, sleep=time.sleep, now=None):
     total, errors = 0, []
     for uid, chat_id in chats:
         st = get_settings(con, uid)
-        if not st["enabled"]:
+        if not st["enabled"] or not chat_allowed(chat_id):
             continue
         terms = _watch(con, uid)
         rx = intel.watch_regex(terms)
@@ -578,10 +640,17 @@ def process(con, kev, fetch_desc=None, sleep=time.sleep, now=None):
     return total, errors
 
 
-def send_test(con, uid):
+def _linked_chat(con, uid):
     chat = chat_of(con, uid)
     if not chat:
         raise ValueError("No Telegram chat is linked")
+    if not chat_allowed(chat["chat_id"]):
+        raise ValueError("The linked chat is not in TELEGRAM_ALLOWED_CHATS")
+    return chat
+
+
+def send_test(con, uid):
+    chat = _linked_chat(con, uid)
     try:
         tg.send_message(chat["chat_id"], _e(T[get_settings(con, uid)["lang"]]["test"]))
     except tg.TelegramError as e:
@@ -621,9 +690,7 @@ def report_chunks(con, kev, day, lang):
 def send_report(con, uid, kev, day=None, scheduled=False, now=None, sleep=time.sleep):
     """Send the report of `day` (default: yesterday). A scheduled report also records the day as done."""
     now = now or int(time.time())
-    chat = chat_of(con, uid)
-    if not chat:
-        raise ValueError("No Telegram chat is linked")
+    chat = _linked_chat(con, uid)
     day = day or _day(now) - timedelta(days=1)
     st = get_settings(con, uid)
     for n, text in enumerate(report_chunks(con, kev, day, st["lang"])):
@@ -642,9 +709,9 @@ def due_reports(con, now=None):
     now = now or int(time.time())
     yesterday = (_day(now) - timedelta(days=1)).isoformat()
     due = []
-    for (uid,) in con.execute("SELECT user_id FROM telegram_chats").fetchall():
+    for uid, chat_id in con.execute("SELECT user_id, chat_id FROM telegram_chats").fetchall():
         st = get_settings(con, uid)
-        if not st["report"]:
+        if not st["report"] or not chat_allowed(chat_id):
             continue
         if not st["report_day"]:  # never set: start with the next midnight
             _ensure_settings(con, uid)
@@ -735,8 +802,20 @@ def _chat_title(chat):
     return chat.get("title") or name or ("@" + chat["username"] if chat.get("username") else str(chat.get("id")))
 
 
-def handle_update(con, upd, kev):
-    """One update from getUpdates: a button press or a command (/start CODE, /raport, /help)."""
+def _start_attempt(chat_id, now):
+    """'ok', 'limited' (the attempt that hits the limit: logged once) or 'blocked' (ignored silently)."""
+    recent = [t for t in _starts.get(chat_id, []) if now - t < START_WINDOW]
+    if len(_starts) > 10000:  # bound the memory a flood of chats could use
+        _starts.clear()
+    recent.append(now)
+    _starts[chat_id] = recent
+    return "ok" if len(recent) <= START_LIMIT else "limited" if len(recent) == START_LIMIT + 1 else "blocked"
+
+
+def handle_update(con, upd, kev, now=None):
+    """One update from getUpdates: a button press or a command (/start CODE, /raport, /help).
+    Chats that are not linked get no answer, except to a valid link code."""
+    now = now or time.time()
     if upd.get("callback_query"):
         return _on_callback(con, upd["callback_query"])
     msg = upd.get("message") or {}
@@ -745,25 +824,34 @@ def handle_update(con, upd, kev):
         return
     cmd, _, arg = text.partition(" ")
     cmd = cmd.split("@")[0].lower()
-    chat_id = chat["id"]
-    users = [u for (u,) in con.execute("SELECT user_id FROM telegram_chats WHERE chat_id = ? ORDER BY user_id", (chat_id,))]
-    lang = get_settings(con, users[0])["lang"] if users else "pl"
+    chat_id, title = chat["id"], _chat_title(chat)
     if cmd == "/start" and arg.strip():
-        uid = link(con, arg, chat_id, _chat_title(chat), kev)
+        if not chat_allowed(chat_id):
+            _log(con, "error", f"chat {chat_id} ({title}) tried to link a profile: not in TELEGRAM_ALLOWED_CHATS")
+            con.commit()
+            return
+        attempt = _start_attempt(chat_id, now)
+        if attempt != "ok":
+            if attempt == "limited":
+                _log(con, "error", f"chat {chat_id} ({title}): too many link attempts, ignoring it for an hour")
+                con.commit()
+            return
+        uid = link(con, arg, chat_id, title, kev)
         con.commit()
         if uid:
-            row = con.execute("SELECT name FROM users WHERE id = ?", (uid,)).fetchone()
-            L = T[get_settings(con, uid)["lang"]]
-            tg.send_message(chat_id, L["linked"].format(name=_e(row[0] if row else uid)))
+            tg.send_message(chat_id, T[get_settings(con, uid)["lang"]]["linked"].format(name=_e(_user_name(con, uid))))
         else:
-            tg.send_message(chat_id, _e(T[lang]["bad_code"]))
-    elif cmd in ("/raport", "/report"):
-        if not users:
-            tg.send_message(chat_id, _e(T[lang]["not_linked"]))
+            _log(con, "error", f"chat {chat_id} ({title}): invalid or expired link code")
+            con.commit()
+        return
+    users = [u for (u,) in con.execute("SELECT user_id FROM telegram_chats WHERE chat_id = ? ORDER BY user_id", (chat_id,))]
+    if not users or not chat_allowed(chat_id):
+        return  # not linked: stay silent
+    if cmd in ("/raport", "/report"):
         for uid in users:
             send_report(con, uid, kev)
     elif cmd in ("/start", "/help"):
-        tg.send_message(chat_id, _e(T[lang]["help" if users else "not_linked"]))
+        tg.send_message(chat_id, _e(T[get_settings(con, users[0])["lang"]]["help"]))
 
 
 # ---------- status for the Config tab ----------
@@ -778,6 +866,8 @@ def status(con, uid):
     st = get_settings(con, uid)
     chat = chat_of(con, uid)
     return dict(configured=tg.configured(), bot=bot, bot_error=bot_error,
-                chat=dict(title=chat["title"], linked=chat["linked"], error=chat["error"]) if chat else None,
+                chat=dict(title=chat["title"], linked=chat["linked"], error=chat["error"], id=chat["chat_id"],
+                          allowed=chat_allowed(chat["chat_id"])) if chat else None,
+                allowlist=allowed_chats() is not None,
                 settings={k: v for k, v in st.items() if k not in ("report_day", "cap_day")},
                 report_day=st["report_day"], base_url=public_url(con), sent_today=sent_today(con, uid))
