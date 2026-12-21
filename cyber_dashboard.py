@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
+import alerts
 import intel
 import profiles
 
@@ -197,6 +198,7 @@ def init_db(path=DB):
     con.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
     profiles.ensure_schema(con)  # users, dashboards, per-user flags (+ migration of older databases)
     intel.ensure_schema(con)     # CVE score cache, story clusters
+    alerts.ensure_schema(con)    # Telegram chats, alert rules, what was sent
     return con
 
 
@@ -340,6 +342,7 @@ def run_update(only=None):
     con.execute("DELETE FROM user_read WHERE url NOT IN (SELECT url FROM items)")
     con.execute("DELETE FROM user_important WHERE url NOT IN (SELECT url FROM items)")
     con.execute("DELETE FROM fetch_log WHERE ts < ?", (now - 14 * 86400,))
+    alerts.cleanup(con, now)
     names = [s["name"] for s in sources]
     con.execute(f"DELETE FROM source_status WHERE name NOT IN ({','.join('?' * len(names))})", names)
     kev = load_kev()
@@ -350,8 +353,34 @@ def run_update(only=None):
     log(con, "stories", "info", f"{merged} items grouped with the same story from another source")
     con.commit()
     render(con, kev)
+    send_alerts(con, kev)
     con.close()
     return ok, failed
+
+
+def fetch_description(url):
+    """og:description / meta description of an article (for alerts about stories whose feeds have no excerpt)."""
+    from bs4 import BeautifulSoup
+    validate_url(url)
+    soup = BeautifulSoup(http_get(url).text[:500_000], "html.parser")
+    for attrs in ({"property": "og:description"}, {"name": "description"}, {"name": "twitter:description"}):
+        tag = soup.find("meta", attrs=attrs)
+        if tag and tag.get("content"):
+            return clean(tag["content"], 600)
+    return ""
+
+
+def send_alerts(con, kev):
+    """Telegram alerts for the stories that became due (needs TELEGRAM_BOT_TOKEN). Never fails the update."""
+    try:
+        sent, errors = alerts.process(con, kev, fetch_description)
+    except Exception as e:
+        sent, errors = 0, [f"{type(e).__name__}: {e}"]
+    if sent:
+        log(con, "alerts", "info", f"{sent} Telegram alert{'s' if sent != 1 else ''} sent")
+    for err in errors:
+        log(con, "alerts", "error", err)
+    con.commit()
 
 
 def enrich(con):
@@ -698,6 +727,9 @@ mark{background:color-mix(in srgb,var(--watch) 35%,transparent);color:inherit;bo
 .tl i{flex:1;background:var(--acc);border-radius:2px 2px 0 0;min-height:0}
 .tlx{display:flex;justify-content:space-between;font-size:.7rem;color:var(--mute)}
 textarea{width:100%;padding:8px 12px;border:1px solid var(--bd);border-radius:8px;background:var(--card);color:var(--fg);font:inherit;resize:vertical}
+input.num,.row>input.num{width:80px;flex:none;min-width:0;padding:4px 8px}.ind{margin-left:22px}
+.aform{border-top:1px solid var(--bd);margin-top:10px;padding-top:4px}.aform.off .ind{opacity:.55}
+code{font-family:ui-monospace,monospace;font-size:.85em;background:var(--bg);border:1px solid var(--bd);border-radius:4px;padding:0 4px}
 </style></head><body><main>
 <h1>Cyber News Dashboard</h1>
 <div class="top"><div class="sub">Updated <span id="updated"></span> · <span id="count"></span></div>
@@ -723,9 +755,12 @@ __BANNER__
 <div id="userList"></div>
 <div class="row"><input id="fUser" placeholder="New user name" maxlength="40" aria-label="New user name"><button class="rd" id="fUserAdd">Add user</button></div></div>
 <div class="box" id="watchBox" hidden><b>Watchlist of <span id="watchOwner"></span></b>
-<div class="meta">Comma separated keywords, names, CVE ids or tags, e.g. <i>Lazarus, Scattered Spider, php2shell, KEV</i>. Matching news are highlighted in every dashboard; nothing is sent anywhere. Whole words, case-insensitive.</div>
+<div class="meta">Comma separated keywords, names, CVE ids or tags, e.g. <i>Lazarus, Scattered Spider, php2shell, KEV</i>. Matching news are highlighted in every dashboard and, with Telegram alerts on, sent to your chat. Whole words, case-insensitive.</div>
 <div class="row"><textarea id="fWatch" rows="3" aria-label="Watchlist" placeholder="Lazarus, Scattered Spider, php2shell"></textarea></div>
 <div class="row"><button class="rd pri" id="fWatchSave">Save watchlist</button><button class="rd" id="fWatchDash" hidden>+ Create a "Watched" dashboard</button><span class="meta" id="watchInfo"></span></div></div>
+<div class="box" id="alertBox" hidden><b>Telegram alerts of <span id="alertOwner"></span></b>
+<div class="meta">One message per story when its CVE is in CISA KEV, it matches your watchlist or its score is high. The ★ / ✓ buttons in Telegram set the same flags as this dashboard. After midnight a report of the previous day arrives.</div>
+<div id="alertBody"></div></div>
 <div class="box" id="dashBox" hidden><b>Dashboards of <span id="dashOwner"></span></b>
 <div class="meta">A dashboard shows only the sources you tick. The list of sources is shared by all users.</div>
 <div id="dashEditor"></div>
@@ -753,6 +788,7 @@ let dataTs=__GENERATED__, known=new Set(), auto=false, autoT=null, loadedFor="";
 let USERS=[], me=null, DASHES=[], dash=null, drafts={};
 let WATCH=[], wrx=null, onlyWatch=false, topDay=false, ents=new Set(), G=[], GBY=new Map(), ENTLBL={}, watchDirty=false;
 let sortBy=lsRaw0("cnd:sort")==="score"?"score":"new";
+let ALERTS=null, aDraft=null, aDirty=false, LINK=null, linkT=null;
 const loadedAt=Date.now();
 function lsRaw0(k){try{return localStorage.getItem(k)}catch(e){return null}}
 const $=id=>document.getElementById(id);
@@ -798,7 +834,10 @@ if(DEMO&&DEMOSTATE&&DEMOSTATE.built){const d=Math.max(0,Math.round(Date.now()/10
     for(const l of CFG.log)l.ts+=d;
     for(const s of CFG.sources)if(s.status)for(const k of ["last_attempt","last_success"])if(s.status[k])s.status[k]+=d}}
 setData(DATA,TAGS);
-if(DEMO&&DEMOSTATE){USERS=DEMOSTATE.users;me=USERS[0].id;DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];applyDemo()}
+if(DEMO&&DEMOSTATE){USERS=DEMOSTATE.users;me=USERS[0].id;DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];applyDemo();demoAlerts()}
+function demoAlerts(){ALERTS={configured:true,bot:"demo_cti_bot",bot_error:null,base_url:"",sent_today:3,
+  chat:{title:(USERS.find(u=>u.id===me)||{}).name||"demo",linked:Math.round(Date.now()/1000)-3*86400,error:null},
+  settings:{enabled:true,on_watch:true,on_kev:true,on_score:true,min_score:70,daily_cap:30,report:true,lang:"pl"}};aDraft=null;aDirty=false}
 read=new Set([...read].filter(u=>known.has(u)));
 important=new Set([...important].filter(u=>known.has(u)));
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -833,9 +872,19 @@ async function loadRemote(){
     if(w.terms.join("\n")!==WATCH.join("\n")){WATCH=w.terms;prep()}
   }catch(e){return}
   syncDrafts();
+  await loadAlerts();
   if(!DASHES.some(d=>d.id===dash)){const w=Number(lsRaw(DKEY+me));dash=DASHES.some(d=>d.id===w)?w:(DASHES[0]?DASHES[0].id:null)}
   await loadConfig();
   if(loadedFor!==me+":"+dash)await loadItems()}
+async function loadAlerts(){
+  try{const a=await getJSON("api/alerts");if(!a||typeof a.configured!=="boolean")return;
+    ALERTS=a;if(!aDirty)aDraft=null;
+    if(LINK&&a.chat){LINK=null;stopLinkPoll();msg="Telegram connected: "+a.chat.title+".";render()}
+    else if(view==="config")renderAlerts()}catch(e){}}
+function startLinkPoll(){stopLinkPoll();linkT=setInterval(()=>{
+  if(!LINK||Date.now()>LINK.until){LINK=null;stopLinkPoll();msg="The link code expired. Click Connect Telegram to get a new one.";render();return}
+  loadAlerts()},3000)}
+function stopLinkPoll(){if(linkT){clearInterval(linkT);linkT=null}}
 async function refreshDashes(){
   try{const c=await getJSON("api/dashboards");if(Array.isArray(c.dashboards)){DASHES=c.dashboards;syncDrafts();render()}}catch(e){}}
 function push(urls,flag){if(synced)api("api/read",{urls,read:flag}).then(refreshDashes).catch(()=>{})}
@@ -856,7 +905,8 @@ async function selectDash(id){
   await loadItems()}
 async function switchUser(id){
   me=id;lsSet(UKEY,String(id));dash=null;active.clear();ents.clear();onlyImp=false;onlyWatch=false;drafts={};watchDirty=false;
-  if(DEMO){DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];syncDrafts();applyDemo();render();return}
+  ALERTS=null;aDraft=null;aDirty=false;LINK=null;stopLinkPoll();
+  if(DEMO){DASHES=DEMOSTATE.dashboards[String(me)];dash=DASHES[0].id;WATCH=DEMOSTATE.watch[String(me)]||[];syncDrafts();applyDemo();demoAlerts();render();return}
   await loadRemote()}
 // ---- auto-refresh
 async function tick(){
@@ -907,12 +957,41 @@ function renderAccounts(force){
   const names=CFG.sources.map(s=>s.name);
   $("dashEditor").innerHTML=Object.keys(drafts).map(id=>dcard(id,drafts[id],names)).join("");
   $("dashEditor").querySelectorAll(".dcard").forEach(applyFilter)}
+function renderAlerts(force){
+  const on=editable&&(synced||DEMO)&&!!ALERTS;$("alertBox").hidden=!on;if(!on)return;
+  const mine=USERS.find(u=>u.id===me);$("alertOwner").textContent=mine?mine.name:"";
+  // never rebuild while somebody is typing in a field of this box
+  const ae=document.activeElement;
+  if(!force&&ae&&ae.closest&&ae.closest("#alertBox")&&ae.matches("input:not([type=checkbox]),select"))return;
+  const A=ALERTS,body=$("alertBody");
+  if(!A.configured){body.innerHTML=`<div class="note">Not set up on this server. Create a bot with @BotFather, set <code>TELEGRAM_BOT_TOKEN</code> and restart the server (see README).</div>`;return}
+  const s=aDraft||(aDraft=Object.assign({base_url:A.base_url||""},A.settings)),chat=A.chat;
+  const ck=(f,label,cls)=>`<label class="chk ${cls||""}"><input type="checkbox" data-af="${f}" ${s[f]?"checked":""}> ${label}</label>`;
+  let h=A.bot_error?`<div class="err">Telegram: ${esc(A.bot_error)}</div>`:"";
+  if(chat)h+=`<div class="row"><span>Connected to <b>${esc(chat.title)}</b>${chat.linked?" since "+fmtFull(chat.linked):""}${A.bot?` · bot @${esc(A.bot)}`:""}</span></div>`+
+    (chat.error?`<div class="err">Last error: ${esc(chat.error)}</div>`:"")+
+    `<div class="row"><button class="rd" data-al="test">Send a test message</button><button class="rd" data-al="report">Send yesterday's report</button><button class="rd" data-al="unlink">Disconnect</button></div>`;
+  else if(LINK)h+=`<div class="row"><span>Open <a href="${esc(LINK.url)}" target="_blank" rel="noopener noreferrer">${esc(LINK.url)}</a> on your phone or computer and press <b>Start</b>.</span></div>
+    <div class="meta">Or send <code>/start ${esc(LINK.code)}</code> to @${esc(A.bot||"your bot")}. The code is valid for 10 minutes; this box updates by itself once the chat is connected.</div>
+    <div class="row"><button class="rd" data-al="cancel">Cancel</button></div>`;
+  else h+=`<div class="row"><button class="rd pri" data-al="link">Connect Telegram</button>${A.bot?`<span class="meta">bot @${esc(A.bot)}</span>`:""}</div>`;
+  h+=`<div class="aform ${s.enabled?"":"off"}">${ck("enabled","Send alerts")}
+    ${ck("on_kev","CVE in the CISA KEV catalog","ind")}
+    ${ck("on_watch","Matches my watchlist"+(WATCH.length?"":" (the watchlist is empty)"),"ind")}
+    <div class="chk ind"><label class="chk" style="margin:0"><input type="checkbox" data-af="on_score" ${s.on_score?"checked":""}> Score at least</label><input type="number" class="num" data-af="min_score" min="0" max="100" value="${Number(s.min_score)}" aria-label="Score threshold"></div>
+    <div class="chk ind">At most <input type="number" class="num" data-af="daily_cap" min="1" max="200" value="${Number(s.daily_cap)}" aria-label="Daily limit"> alerts per day <span class="meta">(the rest stays in the dashboard and the report)</span></div>
+    ${ck("report","Daily report after midnight: top 10 stories of the previous day")}
+    <div class="row"><label for="aLang">Message language</label><select id="aLang" data-af="lang"><option value="pl">Polski</option><option value="en">English</option></select><span class="meta">labels and buttons; summaries stay in the language of the source</span></div>
+    <div class="row"><input data-af="base_url" value="${esc(s.base_url||"")}" placeholder="Dashboard address, e.g. http://pi.tail1234.ts.net:8080" aria-label="Dashboard address"></div>
+    <div class="meta">For the "Open dashboard" button under each message; shared by all users. Empty: no button.</div>
+    <div class="row"><button class="rd pri" data-al="save">Save alert settings</button><span class="meta">${Number(A.sent_today)||0} alert${A.sent_today===1?"":"s"} sent today</span></div></div>`;
+  body.innerHTML=h;$("aLang").value=s.lang==="en"?"en":"pl"}
 function renderConfig(){
   $("cfgInfo").textContent="Last update: "+(CFG.last_update?ago(CFG.last_update):"never")+(CFG.updating?" · updating...":"");
   $("upd").hidden=!editable;$("upd").disabled=!!CFG.updating;$("addBox").hidden=!editable;
   const note=editable?msg:"Read-only view: status as of the last build. Users, dashboards, the watchlist, adding sources and the refresh schedule need the self-hosted server (see README).";
   $("cfgMsg").hidden=!note;$("cfgMsg").textContent=note;
-  renderSched();renderAccounts();
+  renderSched();renderAccounts();renderAlerts();
   $("cfgTable").innerHTML=CFG.sources.length?CFG.sources.map(s=>{
     const x=s.status,c=!s.enabled?"off":!x?"":x.ok?"ok":"bad",l=!s.enabled?"disabled":!x?"never fetched":x.ok?"OK":"FAILED",nm=esc(s.name);
     return `<div class="src ${c}"><div class="srch"><b>${nm}</b><span class="tag">${esc(s.type)}</span><span class="tag ${c==="bad"?"kev":""}">${l}</span>
@@ -1065,6 +1144,23 @@ $("watchBox").onclick=async e=>{
       const d=curDash();if(d&&d.watch)await loadItems();await refreshDashes();render()}
     else if(b.id==="fWatchDash"){const r=await api("api/dashboards",{name:"Watched",all:true,watch:true,sources:[]});
       msg='Dashboard "Watched" created.';await refreshDashes();await selectDash(r.id);renderAccounts(true);render()}
+  }catch(err){msg="Error: "+err.message;render()}};
+// Telegram alerts
+$("alertBox").addEventListener("input",e=>{const f=e.target.dataset.af;if(!f||!aDraft)return;aDirty=true;
+  aDraft[f]=e.target.type==="checkbox"?e.target.checked:e.target.type==="number"?Number(e.target.value):e.target.value;
+  if(f==="enabled")renderAlerts(true)});
+$("alertBox").onclick=async e=>{
+  const b=e.target.closest("button[data-al]");if(!b)return;const a=b.dataset.al;
+  try{
+    if(a==="save"){ALERTS=await api("api/alerts/settings",aDraft);aDirty=false;aDraft=null;msg="Alert settings saved. They apply to news from now on."}
+    else if(a==="link"){const r=await api("api/alerts/link");LINK=Object.assign(r,{until:Date.now()+r.expires_in*1000});startLinkPoll();msg=""}
+    else if(a==="cancel"){LINK=null;stopLinkPoll()}
+    else if(a==="test"){await api("api/alerts/test");msg="Test message sent - check Telegram."}
+    else if(a==="report"){const r=await api("api/alerts/report");msg="Report for "+r.day+" sent."}
+    else if(a==="unlink"){if(!confirm("Disconnect Telegram? No more alerts or reports will be sent to this chat."))return;
+      await api("api/alerts/unlink");msg="Telegram disconnected."}
+    else return;
+    if(a!=="save")await loadAlerts();renderAlerts(true);render()
   }catch(err){msg="Error: "+err.message;render()}};
 // dashboards (drafts survive re-renders; nothing is sent until Save)
 const card=el=>el.closest(".dcard");
