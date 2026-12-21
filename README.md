@@ -14,7 +14,7 @@ A self-hosted aggregator for cybersecurity news. It collects articles from RSS f
 - **Entities:** threat actors (with aliases), malware, vendors and MITRE ATT&CK techniques, from an editable `entities.yml`. Click one to filter and see its 30-day timeline.
 - **Watchlist:** your keywords (`Lazarus, Scattered Spider, php2shell`) are highlighted everywhere and can get their own dashboard.
 - **Telegram alerts:** one message per story (CISA KEV, watchlist match or high score) with a short summary, ★ Important / ✓ Read buttons that sync with the dashboard, and a daily report of the previous day after midnight.
-- **Users and dashboards:** profiles with their own source selections, read and Important (★) flags, synced across devices.
+- **Accounts and dashboards:** a login per user, admin and user roles, dashboards with their own source selections, read and Important (★) flags, synced across devices.
 - **Config tab:** per-source status, error messages and fetch log; add sources and set the refresh interval from the browser.
 
 ## Quick start
@@ -28,7 +28,8 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 python cyber_dashboard.py      # fetch news and build public/index.html
-python server.py               # http://localhost:8080
+python server.py --set-password Default   # the first account (admin); asks for the password
+python server.py               # http://localhost:8080, log in as Default
 ```
 
 `python cyber_dashboard.py --sample` renders a preview with fake data, no network needed.
@@ -80,6 +81,8 @@ What you get:
 - **Daily report** after midnight (server time zone): the top 10 stories of the previous day. `/raport` (or `/report`) in the chat sends it on demand.
 - A daily limit (30 by default) stops floods; stories over the limit stay in the dashboard and the report.
 
+Who can use the bot: anyone on Telegram can find and message a bot, so the server decides. Chats that are not linked get no answer at all (except to a valid link code), link codes are one-time and expire after 10 minutes, and a chat gets at most 5 link attempts an hour. To lock the bot to your own chats, put their ids in `TELEGRAM_ALLOWED_CHATS` (comma separated) in `/etc/cyber-dashboard.env`: the chat id is shown in **Config → Telegram alerts** once linked, and attempts from other chats appear in the log. If a profile is linked to another chat or disconnected, the previous chat gets a message. In @BotFather, `/setjoingroups` → Disable stops anyone adding the bot to groups.
+
 The server only makes outgoing HTTPS requests to `api.telegram.org` (long polling): no open ports, public address or Tailscale Funnel needed. Messages pass through Telegram's servers (bot chats are not end-to-end encrypted). The token is read from the environment only; it is never stored in the database or shown in the UI. Set **Dashboard address** in the alert settings (for example your Tailscale name, `http://pi.tail1234.ts.net:8080`) to get an "Open dashboard" button.
 
 ## Deployment
@@ -92,13 +95,23 @@ git clone https://github.com/wchecinski/CTI-news.git && cd CTI-news
 bash deploy/install.sh         # systemd service on port 8080, refreshes news by itself
 ```
 
-To reach it from your phone, install [Tailscale](https://tailscale.com/) on both devices and open `http://<pi-name>:8080`.
+`install.sh` asks for the admin password (the first account, `Default`, unless you name another). To reach the dashboard from your phone, install [Tailscale](https://tailscale.com/) on both devices and open `http://<pi-name>:8080`.
+
+For HTTPS, let Tailscale serve it: `sudo tailscale serve --bg 8080` gives `https://<pi-name>.<tailnet>.ts.net` with a certificate. Then add `COOKIE_SECURE=1` to `/etc/cyber-dashboard.env` and restart the service, so the login cookie is only sent over HTTPS.
 
 **Live demo on GitHub Pages:** set **Settings → Pages → Source: GitHub Actions**. On every push to `main`, `.github/workflows/update.yml` publishes the sample-data preview (`--sample`); it fetches nothing from news sites.
 
 ## Security
 
-The server has **no authentication**: keep it on your LAN or tailnet, never port-forward it or expose it with Tailscale Funnel. User profiles only separate views: anyone who can open the page can change any profile's alert settings or link a chat to it. Built in: SSRF guard for UI-added sources, Host header check against DNS rebinding (extra names via `ALLOWED_HOSTS`), JSON-only writes.
+Everything except the login page needs an account. The first password can only be set on the server (`python server.py --set-password NAME`); until then nobody can log in. That command is also the way back in if you forget a password. `python server.py --users` lists the accounts.
+
+- **Roles:** an *admin* manages sources, the refresh schedule, users and the Telegram dashboard address; a *user* manages their own dashboards, watchlist, alerts and flags. The last admin cannot be removed.
+- **Passwords:** at least 10 characters, stored as salted scrypt hashes. Admins create users with an initial password; users change it in **Config → Account**. Changing or resetting a password logs out the account's other sessions.
+- **Sessions:** a random token in an `HttpOnly`, `SameSite=Lax` cookie, valid 30 days after the last use; the database keeps only its hash. **Config → Account** lists your sessions and logs them out.
+- **Guessing:** after 5 failed logins for an account or from an address, each attempt waits (30 s, doubling, up to 15 min). Failed logins are written to the log.
+- **Requests:** writes must be JSON from the dashboard's own origin (`Origin` check); pages cannot be framed. Also built in: SSRF guard for UI-added sources and a Host header check against DNS rebinding (extra names via `ALLOWED_HOSTS`).
+
+Still keep it on your LAN or tailnet: never port-forward it or expose it with Tailscale Funnel. Behind a reverse proxy on the same machine (e.g. `tailscale serve`) the client address comes from `X-Forwarded-For`.
 
 ## Project layout
 
@@ -107,6 +120,7 @@ cyber_dashboard.py   collect, store, render (also the CLI)
 intel.py             entities, CVE scores, importance score, story grouping, watchlist
 profiles.py          users, dashboards, watchlists
 alerts.py            Telegram alerts, deduplication, buttons, daily report
+auth.py              accounts, passwords, sessions, login throttling, roles
 telegram.py          minimal Telegram Bot API client (stdlib only)
 server.py            web server, API, scheduler, Telegram polling (stdlib only)
 tests/               pytest tests (pip install pytest; python -m pytest)

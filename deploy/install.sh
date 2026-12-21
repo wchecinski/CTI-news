@@ -33,6 +33,8 @@ else
     echo "    skipped (add TELEGRAM_BOT_TOKEN=... to $ENV_FILE later and restart the service)"
   fi
 fi
+echo "    tip: after linking your chat, add TELEGRAM_ALLOWED_CHATS=<your chat id> to $ENV_FILE"
+echo "    (shown in Config -> Telegram alerts) so no other chat can ever link to the bot"
 TZ_NOW="$(timedatectl show -p Timezone --value 2>/dev/null || echo unknown)"
 echo "    timezone: $TZ_NOW (the daily report is sent after midnight in this zone;"
 echo "    change it with: sudo timedatectl set-timezone Europe/Warsaw)"
@@ -64,6 +66,18 @@ sudo rm -f /etc/systemd/system/cyber-dashboard-update.timer /etc/systemd/system/
 echo "==> First build (fetching news, may take a minute)"
 "$APP_DIR/.venv/bin/python" "$APP_DIR/cyber_dashboard.py" || echo "(some sources failed - see the Config tab)"
 
+echo "==> Admin account"
+if (cd "$APP_DIR" && "$APP_DIR/.venv/bin/python" -c 'import sys, auth, cyber_dashboard as cd; sys.exit(0 if auth.any_password(cd.init_db()) else 1)'); then
+  echo "    accounts with passwords exist (change one with: .venv/bin/python server.py --set-password NAME)"
+elif [ -t 0 ]; then
+  read -r -p "    Admin user name [Default]: " ADMIN
+  ADMIN="${ADMIN:-Default}"
+  (cd "$APP_DIR" && "$APP_DIR/.venv/bin/python" server.py --set-password "$ADMIN" --admin) || \
+    echo "    not set - run later: cd $APP_DIR && .venv/bin/python server.py --set-password $ADMIN --admin"
+else
+  echo "    no password yet - nobody can log in. Run: cd $APP_DIR && .venv/bin/python server.py --set-password Default"
+fi
+
 echo "==> Starting the service"
 sudo systemctl daemon-reload
 sudo systemctl enable cyber-dashboard.service
@@ -71,5 +85,5 @@ sudo systemctl restart cyber-dashboard.service
 
 IP="$(hostname -I | awk '{print $1}')"
 echo
-echo "Done. Open: http://$IP:$PORT"
+echo "Done. Open: http://$IP:$PORT and log in"
 echo "Set how often the news refresh in the Config tab."

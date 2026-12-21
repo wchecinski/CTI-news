@@ -203,17 +203,78 @@ def test_button_from_unlinked_chat_is_refused(con, bot):
 
 # ---------- linking + commands ----------
 
+@pytest.fixture(autouse=True)
+def fresh_limits(monkeypatch):
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHATS", raising=False)
+    alerts._starts.clear()
+
+
+def cmd(con, text, chat_id, n=1, **chat):
+    alerts.handle_update(con, {"update_id": n, "message": {"text": text, "chat": dict(id=chat_id, **chat)}}, set())
+
+
+def log_lines(con):
+    return [m for (m,) in con.execute("SELECT message FROM fetch_log WHERE source = 'telegram' ORDER BY id")]
+
+
 def test_start_command_links_chat(con, bot):
     code = alerts.new_code(con, 1)
     con.commit()
-    alerts.handle_update(con, {"update_id": 1, "message": {"text": "/start nope", "chat": {"id": 9}}}, set())
-    assert "nieprawidłowy" in bot.sent()[-1]["text"] and alerts.chat_of(con, 1) is None
-    alerts.handle_update(con, {"update_id": 2, "message": {"text": f"/start {code}",
-                                                          "chat": {"id": 9, "first_name": "Wo"}}}, set())
+    cmd(con, "/start nope", 9)
+    assert bot.sent() == [] and alerts.chat_of(con, 1) is None  # a wrong code gets no answer
+    assert "invalid or expired" in log_lines(con)[-1]
+    cmd(con, f"/start {code}", 9, first_name="Wo")
     assert alerts.chat_of(con, 1)["chat_id"] == 9 and "Default" in bot.sent()[-1]["text"]
     # a code works once
-    alerts.handle_update(con, {"update_id": 3, "message": {"text": f"/start {code}", "chat": {"id": 10}}}, set())
+    cmd(con, f"/start {code}", 10)
     assert alerts.chat_of(con, 1)["chat_id"] == 9
+
+
+def test_unlinked_chats_get_no_answer(con, bot):
+    for text in ("/start", "/help", "/raport", "/report", "hello"):
+        cmd(con, text, 77)
+    assert bot.sent() == []
+
+
+def test_allowlist(con, bot, monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHATS", "9, 11")
+    code = alerts.new_code(con, 1)
+    con.commit()
+    cmd(con, f"/start {code}", 10)
+    assert alerts.chat_of(con, 1) is None and bot.sent() == []
+    assert "not in TELEGRAM_ALLOWED_CHATS" in log_lines(con)[-1]
+    cmd(con, f"/start {code}", 9)
+    assert alerts.chat_of(con, 1)["chat_id"] == 9
+    # a chat removed from the list later gets nothing more
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHATS", "11")
+    profiles.set_watch(con, 1, "Akira")
+    add(con, "https://a/al", "Akira ransomware again")
+    assert alerts.process(con, set(), sleep=lambda s: None)[0] == 0
+    with pytest.raises(ValueError):
+        alerts.send_test(con, 1)
+    assert alerts.status(con, 1)["chat"]["allowed"] is False
+
+
+def test_link_attempts_are_limited(con, bot):
+    for n in range(alerts.START_LIMIT + 3):
+        cmd(con, "/start WRONGCOD", 50, n)
+    code = alerts.new_code(con, 1)
+    con.commit()
+    cmd(con, f"/start {code}", 50, 99)
+    assert alerts.chat_of(con, 1) is None  # even a valid code is ignored for an hour
+    assert sum("too many link attempts" in m for m in log_lines(con)) == 1
+
+
+def test_relink_and_unlink_notify_the_old_chat(con, bot):
+    link_user(con)
+    code = alerts.new_code(con, 1)
+    con.commit()
+    cmd(con, f"/start {code}", 888)
+    to_old = [m for m in bot.sent() if m["chat_id"] == CHAT]
+    assert to_old and "innym czatem" in to_old[-1]["text"]
+    alerts.unlink(con, 1)
+    assert bot.sent()[-1]["chat_id"] == 888 and "odłączony" in bot.sent()[-1]["text"]
+    assert any("moved from chat" in m for m in log_lines(con))
 
 
 def test_expired_code(con, bot):
